@@ -153,13 +153,13 @@ def main() -> None:
         choices=["feedforward", "trm_looped", "ebr_descent", "coupled_gda", "coupled_eg"],
     )
     parser.add_argument("--summarize_dir", type=str, default=None)
-    parser.add_argument("--steps", type=int, default=8000)
+    parser.add_argument("--steps", type=int, default=12000)
     parser.add_argument("--batch_size", type=int, default=1024)
-    parser.add_argument("--refresh_every", type=int, default=16)
-    parser.add_argument("--eval_every", type=int, default=500)
+    parser.add_argument("--refresh_every", type=int, default=12)
+    parser.add_argument("--eval_every", type=int, default=1000)
     parser.add_argument("--holdout_frac", type=float, default=0.20)
-    parser.add_argument("--mmd_eta", type=float, default=1.5)
-    parser.add_argument("--mmd_tau", type=float, default=0.005)
+    parser.add_argument("--mmd_eta", type=float, default=0.25)
+    parser.add_argument("--mmd_tau", type=float, default=0.08)
     parser.add_argument("--lr", type=float, default=4e-4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out_dir", type=str, default="experiments/liars_dice/results")
@@ -209,8 +209,8 @@ def main() -> None:
         if step == 1 or (step - 1) % args.refresh_every == 0:
             pi_cur, _ = evaluate_full_policy(model, env, loops=8)
             q_cf, _, r_opp = env.compute_counterfactual_values(pi_cur)
-            # Anneal magnetic temperature `tau` gently toward 0.0005 for sharp Nash convergence
-            tau_t = max(5e-4, args.mmd_tau * (1.0 - 0.9 * (step / args.steps)))
+            # Anneal magnetic temperature `tau` gently from `mmd_tau` down to `0.005` for stable last-iterate convergence
+            tau_t = max(0.005, args.mmd_tau * (1.0 - 0.94 * (step / args.steps)))
             alpha = 1.0 / (1.0 + args.mmd_eta * tau_t)
             log_pi = pi_cur.clamp_min(1e-9).log()
             mmd_logits = (alpha * log_pi + (args.mmd_eta * alpha) * q_cf).masked_fill(~env.legal_mask_3d, -1e9)

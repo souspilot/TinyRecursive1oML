@@ -22,7 +22,7 @@ fi
 
 GPU0=${GPUS[0]:-0}
 GPU1=${GPUS[1]:-${GPU0}}
-STEPS=${STEPS:-8000}
+STEPS=${STEPS:-12000}
 SEEDS=${SEEDS:-"42 43 44"}
 
 echo "Running Liar's Dice (1d6) 5-arm experiment across GPU0=${GPU0} and GPU1=${GPU1} (steps=${STEPS}, seeds=${SEEDS})"
