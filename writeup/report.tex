@@ -43,7 +43,7 @@
   \end{tikzpicture}}
 
 \title{\textbf{Recursive Reasoning on Puzzles with Many Solutions:\\The Validity--Diversity Trade-off}\\[6pt]
-\large AIL8022 (Reasoning and Thinking Models) --- Final Project Report}
+\large AIL8022 (Reasoning and Thinking Models) Final Project Report}
 \author{Harshit Bisht (2025AIZ8455) \quad Ashwendh Chowdhary (2026AIY7513)\\[2pt]
 \small Indian Institute of Technology Delhi}
 \date{November 28, 2026}
@@ -52,7 +52,7 @@
 \maketitle
 
 \begin{abstract}
-Many constraint-satisfaction puzzles admit more than one valid solution, and a generative reasoner should satisfy two properties on them: \emph{validity} (each sampled answer satisfies every constraint) and \emph{diversity} (repeated samples cover many distinct valid solutions). Generative Recursive Reasoning Models (GRAM)~\cite{baek2026} extend deterministic tiny recursive reasoners by adding random stochastic guidance at every transition, drawn during training from a posterior that sees the target solution and at test time from a learned prior regularised with KL weight $\beta$. In this project, we build five multi-solution benchmarks whose solution sets are counted exactly---three generated tasks (Sudoku, mazes, graph colouring) and two tasks constructed by loosening human-made puzzles from Pencil Puzzle Bench (heyawake and nurikabe)---and evaluate GRAM against simpler posterior-free baselines (\bok{} and MinLoss) on the exact same recursive network at matched training compute. Across all five tasks, we find a strict validity--diversity trade-off: GRAM produces the most distinct valid solutions on every task, MinLoss or \bok{} achieves the highest validity on every task, and GRAM's diversity costs between 0.9 and 22 percentage points of validity on the test split. Furthermore, GRAM's $\beta$ works only in a narrow, task-specific band, whereas all models generate solutions absent from their training targets at the rate of a uniform sampler. We then investigate five architectural and training interventions to obtain both high validity and high diversity in a single model. Adding test-time, persistent, or trained randomness plateaus below GRAM's diversity; training every rollout or mixing prior-trained MinLoss rows into GRAM causes diversity to collapse to MinLoss's level; and backpropagating gradients through all transitions of each supervision step yields the first training improvement to \bok{}'s frontier on generated and human-made puzzles, though with training instability on graph colouring.
+Many constraint-satisfaction puzzles admit more than one valid solution. An ideal generative reasoner for them should have high \emph{validity} (each sampled answer satisfies every constraint) and \emph{diversity} (repeated samples cover many distinct valid solutions). Generative Recursive Reasoning Models (GRAM)~\cite{baek2026} extend deterministic tiny recursive reasoners by adding random stochastic guidance at every transition, drawn during training from a posterior that sees the target solution and at test time from a learned prior trained to mimic the posterior with KL weight $\beta$. In this project, we use five multi-solution puzzles with known solution sets and evaluate GRAM against simpler posterior-free baselines (\bok{} and MinLoss) on the exact same recursive network at matched training compute. Across all five tasks, we find a strict validity--diversity trade-off: GRAM produces the most distinct valid solutions on every task, MinLoss or \bok{} achieves the highest validity on every task, and GRAM's diversity costs between 0.9 and 22 percentage points of validity on the test split. Furthermore, GRAM's $\beta$ works only in a narrow, task-specific band, whereas all models generate solutions absent from their training targets at the rate of a uniform sampler. We then investigate five architectural and training interventions to obtain both high validity and high diversity in a single model. Adding test-time, persistent, or trained randomness plateaus below GRAM's diversity; training every rollout or mixing prior-trained MinLoss rows into GRAM causes diversity to collapse to MinLoss's level; and backpropagating gradients through all transitions of each supervision step yields the first training improvement to \bok{}'s frontier on generated and human-made puzzles, though with training instability on graph colouring.
 \end{abstract}
 
 \tableofcontents
@@ -63,10 +63,10 @@ Many constraint-satisfaction puzzles admit more than one valid solution, and a g
 \label{sec:intro}
 % =============================================================================
 
-A Sudoku grid with few clues, a maze containing loops, or a pencil puzzle with a missing numeric constraint has many valid solutions. When evaluating a reasoning model on problems with multiple correct answers, single-sample accuracy is no longer sufficient. Instead, a capable model must do two distinct things:
+When evaluating a reasoning model on problems with multiple correct answers, single-sample accuracy is no longer sufficient. Instead, a capable model must do two distinct things:
 \begin{enumerate}
-  \item \textbf{Validity:} every answer it outputs must satisfy all constraints of the problem, committing coherently to a single valid solution rather than outputting an invalid ``blend'' of several solutions (Figure~\ref{fig:blend}).
-  \item \textbf{Diversity:} across repeated independent samples for the same input, it should return many \emph{different} valid solutions. Diversity is what makes test-time scaling useful: majority voting, best-of-$n$ filtering with an external verifier, and downstream selection under constraints unknown during training all depend on drawing distinct valid candidates.
+  \item \textbf{Validity:} every answer it outputs must satisfy all constraints of the problem rather than outputting an invalid ``blend'' of several solutions (Figure~\ref{fig:blend}).
+  \item \textbf{Diversity:} across repeated independent samples for the same input, it should return many \emph{different} valid solutions.
 \end{enumerate}
 
 \begin{figure}[!ht]
@@ -82,9 +82,9 @@ A Sudoku grid with few clues, a maze containing loops, or a pencil puzzle with a
 \end{figure}
 
 \paragraph{From deterministic to generative recursive reasoners.}
-Tiny recursive reasoning architectures such as the Hierarchical Reasoning Model (HRM)~\cite{wang2025} and Tiny Recursive Model (TRM)~\cite{jolicoeur2025} solve difficult combinatorial puzzles by repeatedly applying a compact transformer block to latent hidden states across many refinement steps. Despite strong accuracy on unique-solution benchmarks, both HRM and TRM follow a deterministic hidden-state trajectory: given an input $x$, they always produce the same output.
+Tiny recursive reasoning architectures such as the Hierarchical Reasoning Model (HRM)~\cite{wang2025} and Tiny Recursive Model (TRM)~\cite{jolicoeur2025} solve difficult combinatorial puzzles by repeatedly applying a compact transformer block to latent hidden states across many refinement steps. Both HRM and TRM follow a deterministic hidden-state trajectory: given an input $x$, they always produce the same output. Thus, it is unclear if their strong accuracy on unique-solution benchmarks can be replicated on multi solution ones.
 
-GRAM~\cite{baek2026} makes this recursive computation generative by adding \emph{stochastic guidance}---a random vector $\epsilon_t$---to the high-level state at every latent transition (Figure~\ref{fig:gram_arch}). Following the conditional variational autoencoder framework~\cite{sohn2015}, GRAM draws $\epsilon_t$ during training from a learned \emph{posterior} $q_\phi(\epsilon_t \mid u_t, y)$ that conditions on both the deterministic state update $u_t$ and the target solution $y$. At test time, where $y$ is unavailable, $\epsilon_t$ is drawn from a learned \emph{prior} $p_\theta(\epsilon_t \mid u_t)$, which is trained alongside the posterior via a Kullback--Leibler (KL) penalty weighted by $\beta$.
+GRAM~\cite{baek2026} makes this recursive computation generative by adding \emph{stochastic guidance} (a random vector $\epsilon_t$) to the high-level state at every latent transition (Figure~\ref{fig:gram_arch}). Following the conditional variational autoencoder framework~\cite{sohn2015}, GRAM draws $\epsilon_t$ during training from a learned \emph{posterior} $q_\phi(\epsilon_t \mid u_t, y)$ that conditions on both the deterministic state update $u_t$ and the target solution $y$. At test time, where $y$ is unavailable, $\epsilon_t$ is drawn from a learned \emph{prior} $p_\theta(\epsilon_t \mid u_t)$, which is trained alongside the posterior via a KL penalty weighted by $\beta$.
 
 \begin{figure}[!ht]
   \centering
@@ -109,17 +109,15 @@ GRAM~\cite{baek2026} makes this recursive computation generative by adding \emph
 \end{figure}
 
 \paragraph{Project goals and structure.}
-Because GRAM relies on variational training with a target-seeing posterior and task-specific KL tuning, we set out to stress-test its behaviour across diverse multi-solution tasks and ask whether simpler posterior-free training objectives on the exact same recursive network can match or surpass it. (Concurrent preprints have also begun exploring energy-based reasoners~\cite{chen2026,hoover2026}; we discuss them as future comparisons in Section~\ref{sec:future}.)
-
-Our study proceeds in two parts:
+GRAM relies on training with a target-seeing posterior and task-specific KL tuning. We set out to stress-test its behaviour across diverse multi-solution tasks and ask whether simpler posterior-free training objectives on the exact same recursive network can match or surpass it. Our study proceeds in two parts:
 \begin{itemize}
-  \item \textbf{Part I --- Baseline Study (Section~\ref{sec:baseline}):} Using five controlled multi-solution benchmarks (Section~\ref{sec:datasets}) and two posterior-free baselines, \Bok{}~\cite{guzman2012,bhattacharyya2018} and MinLoss~\cite{nandwani2021} (Section~\ref{sec:models}), we answer three foundational questions:
+  \item \textbf{Part I Baseline Study (Section~\ref{sec:baseline}):} Using five controlled multi-solution puzzles (Section~\ref{sec:datasets}) and two posterior-free baselines, \Bok{}~\cite{guzman2012,bhattacharyya2018} and MinLoss~\cite{nandwani2021} (Section~\ref{sec:models}), we answer three foundational questions:
     \begin{itemize}
       \item[\textbf{Q1:}] How should GRAM's KL weight $\beta$ be chosen for a new task, and how does it fail outside that range?
       \item[\textbf{Q2:}] Is a posterior that sees the target during training needed for validity or for diversity?
       \item[\textbf{Q3:}] When only a small subset of solutions per puzzle is stored for training, do these models generate the remaining \emph{unseen} solutions?
     \end{itemize}
-  \item \textbf{Part II --- Closing the Validity--Diversity Gap (Section~\ref{sec:ideas}):} Part I reveals a sharp trade-off: GRAM is consistently the most diverse model, whereas posterior-free baselines are consistently the most valid. We therefore test five targeted ideas---test-time state noise, persistent and trained randomness, training every rollout under nearest and balanced assignments, a hybrid prior/posterior GRAM objective, and unrolling gradients through all transitions of each supervision step---to understand what prevents a single model from achieving both.
+  \item \textbf{Part II Closing the Validity--Diversity Gap (Section~\ref{sec:ideas}):} Part I reveals a sharp trade-off: GRAM is consistently the most diverse model, whereas posterior-free baselines are consistently the most valid. We therefore test five targeted ideas (test-time state noise, persistent and trained randomness, training every rollout under nearest and balanced assignments, a hybrid prior/posterior GRAM objective, and unrolling gradients through all transitions of each supervision step) to understand what prevents a single model from achieving both.
 \end{itemize}
 
 % =============================================================================
@@ -127,7 +125,7 @@ Our study proceeds in two parts:
 \label{sec:datasets}
 % =============================================================================
 
-To evaluate validity, solution coverage, and generalisation to held-out solutions without approximation error, every benchmark in our study has its solution counts enumerated exactly. We primarily use five tasks---three procedurally generated and two derived from human-crafted logic puzzles---summarised in Table~\ref{tab:datasets}. Earlier exploratory experiments were also conducted on $10\times 10$ N-Queens (1--3 queens given; recorded in \texttt{writeup/icml2027/extra\_results.pdf}).
+We primarily use five tasks with exact solution set determined by non-neural solvers---three procedurally generated and two derived from human-crafted logic puzzles---summarised in Table~\ref{tab:datasets}.
 
 \begin{table}[!ht]
   \centering
@@ -215,7 +213,7 @@ Table~\ref{tab:methods} summarises the three baseline methods trained via \textt
 \end{table}
 
 \paragraph{GRAM and reference $\beta$.}
-GRAM trains against one randomly chosen stored solution per input per epoch, sampling per-cell stochastic guidance from its posterior $q_\phi(\epsilon_t \mid u_t, y)$ and penalising $\beta\,\mathrm{KL}(q_\phi \,\|\, p_\theta)$ (with Dreamer-style KL balancing $\alpha=0.8$). Because cross-entropy is averaged over cells while KL is summed, GRAM's own configurations follow the scaling rule $\beta \approx 4.5 / (\text{number of answer cells})$. We adopt this exact rule for our \emph{reference $\beta$} values: $0.05$ on Sudoku, $0.45$ on graph colouring, $0.02$ on mazes, and $0.045$ on heyawake and nurikabe.
+GRAM trains against one randomly chosen stored solution per input per epoch, sampling per-cell stochastic guidance from its posterior $q_\phi(\epsilon_t \mid u_t, y)$ and penalising $\beta\,\mathrm{KL}(q_\phi \,\|\, p_\theta)$. GRAM's own configurations follow the scaling rule $\beta \approx 4.5 / (\text{number of answer cells})$. We adopt this exact rule for our \emph{reference $\beta$} values: $0.05$ on Sudoku, $0.45$ on graph colouring, $0.02$ on mazes, and $0.045$ on heyawake and nurikabe.
 
 \paragraph{Why MinLoss and \Bok{}?}
 In a posterior-free model whose stochastic guidance is drawn from $\mathcal{N}(0, I)$ without seeing the target, training naively against a random stored solution pulls the same input toward conflicting targets across epochs, causing the network to output invalid averages of solutions~\cite{nandwani2021} (Figure~\ref{fig:blend}). \textbf{MinLoss}~\cite{nandwani2021} resolves this conflict by computing cross-entropy against whichever stored solution $s \in S(x)$ is closest to the model's current prediction $\hat{y}$, allowing the model to commit cleanly to one valid solution. \textbf{\Bok{}} combines MinLoss with multiple-choice / best-of-many training~\cite{guzman2012,bhattacharyya2018}: each input in a batch is replicated $K=8$ times with independent $\mathcal{N}(0, I)$ guidance draws, and cross-entropy is applied \emph{only} to the single rollout achieving minimum loss against any stored solution (Figure~\ref{fig:bok_diagram}):
@@ -258,17 +256,17 @@ while halting-head supervision is averaged across rollouts. To keep total comput
 
 \subsection{Sampling Protocol and Metrics}
 \label{sec:metrics}
-{\sloppy At evaluation time (\texttt{sample\_predictions.py} and \texttt{scripts/analyze\_multi\_samples.py}), every model draws \textbf{100 independent samples per input}. Each sample runs all 16 supervision steps with fresh stochastic guidance at every transition and greedy argmax token decoding at the final step. Importantly, we apply \textbf{no early halting and no post-hoc sample selection or verifier filtering}, measuring the raw distribution produced by the model.\par}
+{\sloppy At evaluation time (\texttt{sample\_predictions.py} and \texttt{scripts/analyze\_multi\_samples.py}), every model draws \textbf{100 independent samples per input}. Each sample runs all 16 supervision steps with fresh stochastic guidance at every transition and greedy argmax token decoding at the final step. We apply \textbf{no early halting and no post-hoc sample selection or verifier filtering}, measuring the raw distribution produced by the model.\par}
 
-Each experimental result is reported as three numbers: \textbf{validity / unique-solution validity / distinct@100}:
+Each experimental result is reported as \textbf{validity / unique-solution validity / distinct@100}:
 \begin{itemize}
-  \item \textbf{Validity (\%):} Percentage of all 100 samples that satisfy every task constraint, averaged across all evaluated inputs.
+  \item \textbf{Validity (\%):} Percentage of valid samples averaged across all evaluated inputs.
   \item \textbf{Unique-solution validity (\%):} Validity restricted to inputs that have \emph{exactly one} solution. Because no choice among solutions is needed on these inputs, any drop here reflects a pure solving failure.
-  \item \textbf{Distinct@100:} Number of distinct valid solutions found among the 100 samples, averaged over inputs with two or more solutions. In brackets, we express \texttt{distinct@100} as a percentage of what an ideal \emph{uniform sampler} over each input's $n$ solutions would find in 100 draws, namely $n\bigl(1 - (1 - 1/n)^{100}\bigr)$. Averaged over multi-solution inputs, a uniform sampler achieves \textbf{39.3} on Sudoku, \textbf{48.4} on graph colouring, \textbf{43.5} on mazes, \textbf{40.3} on heyawake, and \textbf{38.7} on nurikabe on validation (test: \textbf{39.2}, \textbf{49.2}, \textbf{44.5}, \textbf{40.4}, \textbf{40.0}). For example, GRAM's 34.0 on validation Sudoku corresponds to 87\% of a uniform sampler.
+  \item \textbf{Distinct@100:} Number of distinct valid solutions found among the 100 samples, averaged over inputs with two or more solutions. In brackets, we express \texttt{distinct@100} as a percentage of what an ideal \emph{uniform sampler} over each input's $n$ solutions would find in 100 draws. For example, GRAM's 34.0 on validation Sudoku corresponds to 87\% of a uniform sampler.
 \end{itemize}
 
 \paragraph{Run summaries vs.\ single-checkpoint evaluations.}
-Because diversity fluctuates noticeably across neighbouring checkpoints, validation comparisons use \emph{run summaries}: we score every second saved checkpoint on 500 validation inputs (\texttt{scripts/score\_checkpoints.sh}) and average the last 4 scored checkpoints (\texttt{scripts/checkpoint\_trends.py}). Test-split evaluations (all 2,000 inputs), unseen-solution evaluations on training inputs, test-time state noise ($\sigma > 0$), and posterior-sampling diagnostics are evaluated on the \emph{final checkpoint} (\texttt{scripts/multi\_evaluate.sh}). Throughout our tables, the best metric value among compared models is \textbf{bold} and the second best is \secbest{underlined} (within a row when models are columns, and within a column when models are rows).
+Because diversity fluctuates noticeably across neighbouring checkpoints, validation comparisons use \emph{run summaries}: we score every second saved checkpoint on 500 validation inputs (\texttt{scripts/score\_checkpoints.sh}) and average the last 4 scored checkpoints (\texttt{scripts/checkpoint\_trends.py}). Test-split evaluations (all 2,000 inputs), unseen-solution evaluations on training inputs, test-time state noise ($\sigma > 0$), and posterior-sampling diagnostics are evaluated on the \emph{final checkpoint} (\texttt{scripts/multi\_evaluate.sh}). Throughout our tables, the best metric value among compared models is \textbf{bold} and the second best is \secbest{underlined}.
 
 % =============================================================================
 \section{Part I: Baseline Study (Questions Q1--Q3)}
@@ -276,7 +274,7 @@ Because diversity fluctuates noticeably across neighbouring checkpoints, validat
 % =============================================================================
 
 \subsection{Q1: How Should $\beta$ Be Chosen for a New Task?}
-\textbf{Answer:} Carefully---$\beta$ works only within a narrow, task-specific band, and carrying over a scaling rule from other tasks can miss that band entirely.
+\textbf{Answer:} $\beta$ works only within a narrow, task-specific band, and carrying over a scaling rule from other tasks can miss that band entirely.
 
 \begin{table}[!ht]
   \centering
@@ -292,7 +290,7 @@ Because diversity fluctuates noticeably across neighbouring checkpoints, validat
     Nurikabe & 0.1 / 0.0 / 0.1 (0\%) & \textbf{82.0} / \secbest{83.9} / \textbf{29.8} (77\%) & \secbest{54.3} / \textbf{88.2} / \secbest{0.5} (1\%) \\
     \bottomrule
   \end{tabular}
-  \caption{GRAM across $\beta$ on validation (run summaries): validity (\%) / unique-solution validity (\%) / distinct@100 (\% of uniform sampler). Reference $\beta$: Sudoku $0.05$, graph colouring $0.45$, maze $0.02$, heyawake and nurikabe $0.045$.}
+  \caption{GRAM across $\beta$ on validation (run summaries). Reference $\beta$: Sudoku $0.05$, graph colouring $0.45$, maze $0.02$, heyawake and nurikabe $0.045$.}
   \label{tab:beta}
 \end{table}
 
@@ -339,18 +337,18 @@ Because diversity fluctuates noticeably across neighbouring checkpoints, validat
   \label{fig:beta_sweep}
 \end{figure}
 
-Table~\ref{tab:beta} and Figure~\ref{fig:beta_sweep} show GRAM trained at $\frac{1}{2}\times$, $1\times$, and $2\times$ the reference $\beta$ on every task. Moving by a factor of two in either direction breaks performance on almost every benchmark---in fact, on heyawake and nurikabe, intermediate sweeps show that GRAM already collapses at just $1.27\times$ the reference $\beta$ (\texttt{distinct@100} drops to $0.6$, or 1--2\% of uniform), while on mazes the reference $\beta = 0.02$ itself has already collapsed ($0.8$ distinct@100) and $\frac{1}{2}\beta = 0.01$ is required to recover diversity.
+Table~\ref{tab:beta} and Figure~\ref{fig:beta_sweep} show GRAM trained at $\frac{1}{2}\times$, $1\times$, and $2\times$ the reference $\beta$ on every task. Moving by a factor of two in either direction breaks performance on almost every benchmark. On heyawake and nurikabe, intermediate sweeps show that GRAM already collapses at just $1.27\times$ the reference $\beta$ (\texttt{distinct@100} drops to $0.6$, or 1--2\% of uniform), while on mazes the reference $\beta = 0.02$ itself has already collapsed ($0.8$ distinct@100) and $\frac{1}{2}\beta = 0.01$ is required to recover diversity. This shows that the thumb rule for calculating $\beta$ in GRAM is not robust to new puzzle tasks.
 
 \paragraph{Diagnosing the two failure modes via posterior sampling.}
 Evaluating GRAM with \textbf{posterior sampling} (\texttt{LATENT=posterior}, where test-time guidance is drawn from the posterior conditioned on a random stored solution rather than from the prior) cleanly separates what goes wrong on either side of the working $\beta$ band:
 \begin{itemize}
-  \item \textbf{Below the band (prior--posterior mismatch):} At $\frac{1}{2}$ reference $\beta$, prior-sampled validity collapses even on unique-solution inputs (79.8\% on Sudoku, 48.2\% on mazes, 1.6\% on heyawake, 0.0\% on nurikabe). Yet posterior sampling still yields \textbf{98--100\% valid answers} (for instance, 99.3\% posterior validity vs.\ 2.2\% prior validity on heyawake at $\frac{1}{2}\beta$). Thus, the recursive network itself knows how to decode valid solutions, but the weakly regularised posterior encodes target information in latent regions that the prior never learns to cover.
+  \item \textbf{Below the band (prior--posterior mismatch):} At $\frac{1}{2}$ reference $\beta$, prior-sampled validity crops even on unique-solution inputs. Yet posterior sampling still yields \textbf{98--100\% valid answers} (for instance, 99.3\% posterior validity vs.\ 2.2\% prior validity on heyawake at $\frac{1}{2}\beta$). Thus, the recursive network itself knows how to decode valid solutions, but the low $\beta$ means that the prior latent samples do not resemble the posterior distribution.
   \item \textbf{Above the band (collapse):} At $2\times$ reference $\beta$, unique-solution validity remains high (88.2--100.0\%), but \texttt{distinct@100} drops to 0.0--2.2 across all tasks and multi-solution validity falls sharply as the model blends conflicting targets. Here, prior and posterior validity agree (e.g.\ 61.0\% prior vs.\ 60.1\% posterior on heyawake at $2\times\beta$), confirming that the stochastic guidance carries virtually no target information.
 \end{itemize}
 
 % -----------------------------------------------------------------------------
 \subsection{Q2: Is a Posterior That Sees the Target Needed?}
-\textbf{Answer:} Not for validity, where posterior-free baselines win on every task---but no posterior-free baseline reaches GRAM's diversity.
+\textbf{Answer:} Not for validity (where posterior-free baselines win on every task) but no posterior-free baseline reaches GRAM's diversity.
 
 \begin{table}[!ht]
   \centering
@@ -374,11 +372,11 @@ Evaluating GRAM with \textbf{posterior sampling} (\texttt{LATENT=posterior}, whe
     Nurikabe & \secbest{81.1} / \secbest{80.3} / \textbf{31.0} (78\%) & 77.9 / 79.1 / \secbest{7.8} (20\%) & \textbf{86.1} / \textbf{89.0} / 1.3 (3\%) \\
     \bottomrule
   \end{tabular}}
-  \caption{Baseline comparison on validation (top) and the 2,000-input test split (bottom). On mazes, where GRAM collapses at the reference $\beta = 0.02$ (test: $39.5 / 97.6 / 1.5$ (3\%)), GRAM is evaluated at its best validation setting $\frac{1}{2}\beta = 0.01$.}
+  \caption{Baseline comparison on validation (top) and the 2,000-input test split (bottom). On mazes, where GRAM collapses at the reference $\beta$, it is evaluated at its best validation setting $\frac{1}{2}\beta = 0.01$.}
   \label{tab:q2}
 \end{table}
 
-Table~\ref{tab:q2} compares GRAM against \Bok{} and MinLoss on both validation and test splits (giving GRAM its best validation $\beta=0.01$ on mazes so the comparison is charitable to GRAM). Every test value lies within 6 points of validation and preserves the exact same qualitative ranking across all five tasks:
+Table~\ref{tab:q2} compares GRAM against \Bok{} and MinLoss on both validation and test splits). Every test value lies within 6 points of validation and preserves the exact same qualitative ranking across all five tasks:
 \begin{itemize}
   \item \textbf{Diversity:} GRAM achieves the highest \texttt{distinct@100} on every task, reaching 78--95\% of an ideal uniform sampler on test. MinLoss is nearly deterministic (0.9--2.8 distinct@100), and \Bok{} sits in between (strongly diverse on graph colouring at 39.6 (80\%), moderate on Sudoku/heyawake/nurikabe at 7.8--11.8, and low on mazes at 2.1).
   \item \textbf{Validity cost of diversity:} MinLoss or \Bok{} achieves the highest validity on every task; no model wins both metrics. On the test split, GRAM's diversity costs \textbf{0.9 percentage points} of validity on graph colouring (99.0\% vs.\ 99.9\%), \textbf{5.0 points} on nurikabe, \textbf{9.6 points} on Sudoku, \textbf{17.4 points} on heyawake, and \textbf{22.1 points} on mazes.
@@ -387,7 +385,7 @@ Table~\ref{tab:q2} compares GRAM against \Bok{} and MinLoss on both validation a
 
 % -----------------------------------------------------------------------------
 \subsection{Q3: Do the Models Produce Unseen Solutions?}
-\textbf{Answer:} Yes---every model produces unseen solutions as often as a uniform sampler over all valid solutions would.
+\textbf{Answer:} Yes. Every model produces unseen solutions as often as a uniform sampler over all valid solutions would.
 
 \begin{table}[!ht]
   \centering
@@ -407,14 +405,14 @@ Table~\ref{tab:q2} compares GRAM against \Bok{} and MinLoss on both validation a
   \label{tab:q3}
 \end{table}
 
-Table~\ref{tab:q3} evaluates the final checkpoints on training inputs with more than 16 valid solutions, measuring what fraction of valid samples fall outside the 16 stored training solutions. Across all five tasks, GRAM, \Bok{}, and even MinLoss produce unseen solutions at essentially the exact rate of a uniform sampler over the full solution set. Neither GRAM's target-conditioned posterior nor MinLoss's nearest-stored-solution objective causes the model to memorise or prefer the specific solutions stored in its training split; storing 16 solutions per input is sufficient to generalise across the rest.
+Table~\ref{tab:q3} evaluates the final checkpoints on training inputs with more than 16 valid solutions, measuring what fraction of valid samples fall outside the 16 stored training solutions. Across all five tasks, GRAM, \Bok{}, and MinLoss produce unseen solutions at essentially the exact rate of a uniform sampler over the full solution set. Neither GRAM's target-conditioned posterior nor MinLoss's nearest-stored-solution objective causes the model to memorise or prefer the specific solutions stored in its training split; storing 16 solutions per input is sufficient to generalise across the rest.
 
 % =============================================================================
 \section{Part II: Can One Model Be Both Valid and Diverse?}
 \label{sec:ideas}
 % =============================================================================
 
-Part I leaves an open design question: can a single model achieve the baselines' validity alongside GRAM's diversity? Table~\ref{tab:ideas_overview} summarises five interventions we tested in sequence---four attempting to raise the diversity of the posterior-free baseline (Ideas 1--3 and 5) and one attempting to raise GRAM's test-time validity (Idea 4).
+Can a single model achieve the baselines' validity alongside GRAM's diversity? Table~\ref{tab:ideas_overview} summarises five interventions we tested: four attempting to raise the diversity of the posterior-free baseline (Ideas 1--3 and 5) and one attempting to raise GRAM's test-time validity (Idea 4).
 
 \begin{table}[!ht]
   \centering
@@ -424,7 +422,7 @@ Part I leaves an open design question: can a single model achieve the baselines'
     \textbf{Idea} & \textbf{Direction} & \textbf{Intervention} & \textbf{Verdict (README)} \\
     \midrule
     Idea 1 & Baseline $\to$ diverse & Add test-time Gaussian state noise $\mathcal{N}(0,\sigma^2)$ to high-level state & \verdictpartial \\
-    Idea 2 & Baseline $\to$ diverse & Persistent or trained randomness (sample-level vector, STRM, train noise) & \verdictfail{} (mixed by task) \\
+    Idea 2 & Baseline $\to$ diverse & Persistent or trained randomness (sample-level vector, STRM, train noise) & \verdictpartial \\
     Idea 3 & Baseline $\to$ diverse & Train all $K=8$ rollouts (\texttt{Nearest} and \texttt{Balanced} target assignments) & \verdictfail \\
     Idea 4 & GRAM $\to$ valid & Hybrid GRAM: train a fraction of batch rows with prior + MinLoss & \verdictfail \\
     Idea 5 & Baseline $\to$ diverse & Backpropagate gradients through all transitions (\texttt{FULL\_GRAD=1}) & \verdictpartial \\
@@ -455,7 +453,7 @@ Part I leaves an open design question: can a single model achieve the baselines'
     Nurikabe & \textbf{78.7} / 7.2 (19\%) & \secbest{78.5} / \secbest{7.7} (20\%) & 76.9 / \textbf{8.5} (22\%) \\
     \bottomrule
   \end{tabular}
-  \caption{Idea 1: \Bok{} with test-time state noise $\sigma$ on validation (validity (\%) / distinct@100 (\% of uniform), final checkpoint; baseline column shows run summary).}
+  \caption{Idea 1: \Bok{} with test-time state noise $\sigma$ on validation.}
   \label{tab:idea1}
 \end{table}
 
@@ -505,16 +503,16 @@ Idea 1's state noise is injected independently per cell and only at test time, s
     \Bok{} trained with state noise $\sigma = 1$ (58k steps) & \secbest{99.3} / 4.1 (10\%) & & \textbf{99.5} / 21.4 (54\%) & \textbf{99.0} / \textbf{27.8} (71\%) \\
     \bottomrule
   \end{tabular}}
-  \caption{Idea 2: Persistent and trained randomness across tasks (top; `--' indicates unique-solution validity not measured, blank indicates not run) and combined with test-time state noise on Sudoku (bottom, validity / distinct@100).}
+  \caption{Idea 2: Persistent and trained randomness across tasks and combined with test-time state noise on Sudoku.}
   \label{tab:idea2}
 \end{table}
 
 \paragraph{Results.}
 Table~\ref{tab:idea2} shows mixed task-level effects that ultimately fail to close the gap to GRAM:
 \begin{itemize}
-  \item Sharing \textbf{one vector per sample} improves mazes ($83.3 / 75.4 / 2.2 \to 85.3 / 87.2 / 7.0$), slightly reduces diversity on Sudoku ($10.4 \to 8.9$), and severely degrades validity on graph colouring ($47.7\%$).
+  \item Sharing \textbf{one vector per sample} improves mazes ($83.3 / 75.4 / 2.2 \to 85.3 / 87.2 / 7.0$), slightly reduces diversity on Sudoku ($10.4 \to 8.9$), and degrades validity on graph colouring ($47.7\%$).
   \item \textbf{STRM} with a random starting state raises no-noise diversity on Sudoku ($10.4 \to 16.8$, and $19.2$ with stochastic guidance at $94.8\%$ validity), but cuts diversity roughly in half on graph colouring ($38.4 \to 19.9$) and heyawake ($9.7 \to 4.1$).
-  \item Combining these variants with state noise on Sudoku never surpasses \textbf{$\sim$28 distinct@100 (71\%)} at 99\% validity (vs.\ GRAM's 34.0, 87\%). \textbf{Training with state noise} shifts the noise threshold at which validity breaks ($\sigma=2$ still achieves $94.0 / 27.2$ (69\%)), without raising peak diversity ($27.8$ at $\sigma=1.5$), and breaks validity on graph colouring ($36.7 / 20.0$ (41\%) at $\sigma=1$ after 80k steps).
+  \item Combining these with state noise on Sudoku never surpasses \textbf{$\sim$28 distinct@100 (71\%)} at 99\% validity (vs.\ GRAM's 34.0, 87\%). \textbf{Training with state noise} shifts the noise threshold at which validity breaks ($\sigma=2$ still achieves $94.0 / 27.2$ (69\%)), without raising diversity ($27.8$ at $\sigma=1.5$), and breaks validity on graph colouring ($36.7 / 20.0$ (41\%) at $\sigma=1$ after 80k steps).
 \end{itemize}
 
 % -----------------------------------------------------------------------------
@@ -525,7 +523,7 @@ Table~\ref{tab:idea2} shows mixed task-level effects that ultimately fail to clo
 Because changing the randomness distribution did not break the $\sim$28 ceiling on Sudoku, we examined credit assignment. Standard \Bok{} discards gradients on 7 of its 8 rollouts per step. Training \emph{all} 8 rollouts toward stored solutions should provide $8\times$ denser supervision and spread rollouts across solutions. We implemented two all-rollout objectives in \texttt{models/losses.py} (\texttt{ACTLossHead}, \texttt{balanced\_assignment}), illustrated in Figure~\ref{fig:rollout_objectives}:
 \begin{itemize}
   \item \textbf{Nearest (\texttt{gram\_std\_nearest}):} Every rollout is trained toward its own closest stored solution.
-  \item \textbf{Balanced (\texttt{gram\_std\_balanced}):} Each stored solution accepts at most $\lceil 8 / |S(x)| \rceil$ rollouts, greedily matching closest rollout--solution pairs first; rollouts forced onto a non-nearest stored solution are weighted by \texttt{FORCED\_WEIGHT=0.3} so forced assignments do not overwhelm solved ones.
+  \item \textbf{Balanced (\texttt{gram\_std\_balanced}):} Each stored solution accepts at most $\lceil 8 / |S(x)| \rceil$ rollouts, greedily matching closest rollout--solution pairs first; rollouts forced onto a non-nearest stored solution are weighted by \texttt{0.3} so forced assignments do not overwhelm solved ones.
 \end{itemize}
 
 \begin{figure}[!ht]
@@ -614,9 +612,7 @@ Because changing the randomness distribution did not break the $\sim$28 ceiling 
 \end{table}
 
 \paragraph{Results and mechanistic hypothesis.}
-Contrary to expectation, training every rollout \emph{lowers} diversity to nearly MinLoss's level across every variant (Table~\ref{tab:idea3}: 3.3--4.6 distinct@100 on Sudoku, and $80.0 / 76.1 / 2.0$ (5\%) on heyawake and $56.8 / 57.0 / 1.3$ (3\%) on nurikabe for \texttt{Balanced} with one vector per sample). Notably, training logs show that \texttt{Balanced} kept roughly half of its rollouts assigned to non-nearest stored solutions right up to the end of training, yet its decoded answers still failed to spread.
-
-Our explanation (which is consistent with the observations here and tested indirectly in Idea 5, though not yet verified by direct latent-perturbation measurements) is that because gradients are stopped before the final transition of each supervision step, the network cannot tell from the late per-cell guidance which global solution a forced rollout was assigned to. Facing conflicting supervision across rollouts that look indistinguishable on the gradient path, the network learns to ignore the stochastic guidance altogether. Paradoxically, \Bok{}'s baseline diversity appears to come from leaving 7 of 8 rollouts \emph{untrained}.
+Contrary to expectation, training every rollout \emph{lowers} diversity to nearly MinLoss's level across every variant (Table~\ref{tab:idea3}: 3.3--4.6 distinct@100 on Sudoku, and $80.0 / 76.1 / 2.0$ (5\%) on heyawake and $56.8 / 57.0 / 1.3$ (3\%) on nurikabe for \texttt{Balanced} with one vector per sample). Notably, training logs show that \texttt{Balanced} kept roughly half of its rollouts assigned to non-nearest stored solutions right up to the end of training, yet its decoded answers still failed to spread. Paradoxically, \Bok{}'s baseline diversity appears to come from leaving 7 of 8 rollouts \emph{untrained}.
 
 % -----------------------------------------------------------------------------
 \subsection{Idea 4: Hybrid GRAM}
