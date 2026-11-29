@@ -234,7 +234,20 @@ def main() -> None:
     rank, world_size, device = init_dist()
     t0 = time.time()
 
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel
+
+    # Compatibility shim: transformers >=5.0 expects `_tied_weights_keys` to be a dict, whereas
+    # Huginn-0125's 2025 `raven_modeling_minimal.py` defines it as a list (e.g. ["lm_head.weight"]).
+    if hasattr(PreTrainedModel, "get_expanded_tied_weights_keys"):
+        _orig_get_tied = PreTrainedModel.get_expanded_tied_weights_keys
+
+        def _compat_get_tied(self: Any, *f_args: Any, **f_kwargs: Any) -> Any:
+            tk = getattr(self, "_tied_weights_keys", None)
+            if isinstance(tk, (list, tuple)):
+                self._tied_weights_keys = {k: "transformer.wte.weight" for k in tk}
+            return _orig_get_tied(self, *f_args, **f_kwargs)
+
+        PreTrainedModel.get_expanded_tied_weights_keys = _compat_get_tied  # type: ignore[method-assign]
 
     load_source = args.model_path if os.path.isdir(args.model_path) else args.hf_repo
     local_only = os.path.isdir(args.model_path)
@@ -243,12 +256,20 @@ def main() -> None:
 
     dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
     tokenizer = AutoTokenizer.from_pretrained(load_source, trust_remote_code=True, local_files_only=local_only)
-    model = AutoModelForCausalLM.from_pretrained(
-        load_source,
-        torch_dtype=dtype,
-        trust_remote_code=True,
-        local_files_only=local_only,
-    ).to(device)
+    try:
+        model = AutoModelForCausalLM.from_pretrained(
+            load_source,
+            dtype=dtype,
+            trust_remote_code=True,
+            local_files_only=local_only,
+        ).to(device)
+    except TypeError:
+        model = AutoModelForCausalLM.from_pretrained(
+            load_source,
+            torch_dtype=dtype,
+            trust_remote_code=True,
+            local_files_only=local_only,
+        ).to(device)
     model.eval()
 
     prompts = build_huginn_probe_prompts(num_prompts=args.num_prompts, seed=0)
