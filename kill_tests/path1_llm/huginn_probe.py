@@ -50,26 +50,40 @@ def make_initial_latent(
 ) -> Optional[Any]:
     """
     Construct a distinct random initial latent state s_0 for Raven/Huginn (`raven_modeling_minimal.py`),
-    scaling its variance by `sigma_mult`.
+    scaling its variance by `sigma_mult`. Falls back safely if custom method signatures differ.
     """
-    gen = torch.Generator(device=input_ids.device)
-    gen.manual_seed(seed)
+    # Locate token embedding layer defensively (Raven may expose transformer.wte or get_input_embeddings)
+    embeds: Optional[torch.Tensor] = None
+    try:
+        emb_fn = model.get_input_embeddings()
+        if emb_fn is not None:
+            embeds = emb_fn(input_ids)
+    except Exception:
+        embeds = None
+    if embeds is None:
+        tr = getattr(model, "transformer", None)
+        if tr is not None and hasattr(tr, "wte"):
+            embeds = tr.wte(input_ids)
+    if embeds is None:
+        return None
 
-    # RavenForCausalLM provides `initialize_state(input_embeds, ...)` on model or model.transformer
     for owner in (model, getattr(model, "transformer", None), getattr(model, "model", None)):
         if owner is not None and hasattr(owner, "initialize_state"):
             init_fn = getattr(owner, "initialize_state")
             sig = inspect.signature(init_fn)
-            # Obtain token embeddings to match shape/dtype expected by initialize_state
-            emb_fn = model.get_input_embeddings()
-            embeds = emb_fn(input_ids)
             kwargs: Dict[str, Any] = {}
             if "scale" in sig.parameters:
                 kwargs["scale"] = float(sigma_mult)
             torch.manual_seed(seed)
             if input_ids.is_cuda:
                 torch.cuda.manual_seed(seed)
-            state = init_fn(embeds, **kwargs)
+            try:
+                state = init_fn(embeds, **kwargs)
+            except Exception:
+                try:
+                    state = init_fn(embeds)
+                except Exception:
+                    return None
             if "scale" not in sig.parameters and sigma_mult != 1.0:
                 if torch.is_tensor(state):
                     state = state * float(sigma_mult)

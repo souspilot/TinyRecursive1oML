@@ -21,6 +21,9 @@ fi
 STEPS=${STEPS:-10000}
 SEED=${SEED:-42}
 
+mkdir -p kill_tests/results
+export PYTHONUNBUFFERED=1
+
 echo "================================================================"
 echo "[Path 1A] Running Huginn-0125 (3.5B) zero-shot contraction probe on ${NPROC} GPU(s)..."
 echo "================================================================"
@@ -28,7 +31,8 @@ if [ -d "kill_tests/assets/huginn-0125" ]; then
   PYTHONPATH=kill_tests/path1_llm torchrun --nproc-per-node "${NPROC}" --rdzv_backend=c10d --rdzv_endpoint=localhost:0 --nnodes=1 \
     kill_tests/path1_llm/huginn_probe.py \
     --model_path kill_tests/assets/huginn-0125 \
-    --out_json kill_tests/results/path1_huginn_probe.json
+    --out_json kill_tests/results/path1_huginn_probe.json \
+    2>&1 | tee kill_tests/results/path1a.log || echo "WARNING: Path 1A failed (see kill_tests/results/path1a.log); continuing to Path 1B..."
 else
   echo "WARNING: kill_tests/assets/huginn-0125 not found (run bash kill_tests/download_assets.sh first). Skipping 1A."
 fi
@@ -42,7 +46,8 @@ for METHOD in ce_standard latent_bestofk latent_repulsive_bok; do
     --method "${METHOD}" \
     --steps "${STEPS}" \
     --seed "${SEED}" \
-    --out_dir kill_tests/results
+    --out_dir kill_tests/results \
+    2>&1 | tee "kill_tests/results/path1b_${METHOD}.log"
 done
 
-PYTHONPATH=kill_tests/path1_llm python kill_tests/path1_llm/train_causal_looped.py --summarize_dir kill_tests/results
+PYTHONPATH=kill_tests/path1_llm python kill_tests/path1_llm/train_causal_looped.py --summarize_dir kill_tests/results | tee kill_tests/results/path1b_summary.log

@@ -34,10 +34,19 @@ from hex_tactics_data import build_hex_tactics_dataset
 
 
 class GridBlock(nn.Module):
-    def __init__(self, d_model: int = 256, n_heads: int = 8) -> None:
+    def __init__(self, d_model: int = 256, n_heads: int = 8, use_math_attn: bool = False) -> None:
         super().__init__()
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.use_math_attn = use_math_attn
         self.norm1 = nn.LayerNorm(d_model)
-        self.attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
+        if use_math_attn:
+            # Explicit math attention supports second-order autograd (`create_graph=True`) needed by EBR
+            self.qkv = nn.Linear(d_model, 3 * d_model)
+            self.out_proj = nn.Linear(d_model, d_model)
+        else:
+            self.attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
         self.norm2 = nn.LayerNorm(d_model)
         self.mlp = nn.Sequential(
             nn.Linear(d_model, 3 * d_model), nn.GELU(), nn.Linear(3 * d_model, d_model)
@@ -45,7 +54,16 @@ class GridBlock(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self.norm1(x)
-        a, _ = self.attn(h, h, h, need_weights=False)
+        if self.use_math_attn:
+            b, n, c = h.shape
+            q, k, v = self.qkv(h).view(b, n, 3, self.n_heads, self.head_dim).unbind(dim=2)
+            q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+            scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+            probs = F.softmax(scores, dim=-1)
+            a = torch.matmul(probs, v).transpose(1, 2).contiguous().view(b, n, c)
+            a = self.out_proj(a)
+        else:
+            a, _ = self.attn(h, h, h, need_weights=False)
         x = x + a
         x = x + self.mlp(self.norm2(x))
         return x
@@ -78,7 +96,7 @@ class TRMLoopedHexNet(nn.Module):
         self.emb = nn.Embedding(3, d_model)
         self.pos = nn.Parameter(torch.randn(1, n_cells, d_model) * 0.02)
         self.adapter = nn.Linear(2 * d_model, d_model)
-        self.core = nn.ModuleList([GridBlock(d_model, n_heads=8) for _ in range(2)])
+        self.core = nn.ModuleList([GridBlock(d_model, n_heads=8, use_math_attn=True) for _ in range(2)])
         self.norm = nn.LayerNorm(d_model)
         self.head = nn.Linear(d_model, 1)
 
@@ -118,7 +136,7 @@ class EBRHexNet(nn.Module):
         self.emb = nn.Embedding(3, d_model)
         self.pos = nn.Parameter(torch.randn(1, n_cells, d_model) * 0.02)
         self.adapter = nn.Linear(2 * d_model, d_model)
-        self.core = nn.ModuleList([GridBlock(d_model, n_heads=8) for _ in range(2)])
+        self.core = nn.ModuleList([GridBlock(d_model, n_heads=8, use_math_attn=True) for _ in range(2)])
         self.e_head = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, 1))
         self.move_head = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, 1))
 
