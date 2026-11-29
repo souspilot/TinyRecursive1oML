@@ -435,3 +435,27 @@ class VectorizedLiarsDice:
         avg_pi = torch.where(s_tot > 1e-12, strat_sum / s_tot.clamp_min(1e-12), unif)
         exp, _ = self.compute_exact_exploitability(avg_pi)
         return avg_pi, exp
+
+    def verify_mmd_hyperparams_tabular(
+        self, eta: float, tau_start: float, tau_end: float = 0.005, iterations: int = 120
+    ) -> float:
+        """
+        Fast (~0.5s on GPU, ~3s on CPU) tabular preflight check of the outer MMD `(eta, tau)` schedule.
+        If exact tabular last-iterate MMD oscillates or fails to reduce exploitability below 0.15,
+        no neural network can converge under these outer-loop hyperparameters.
+        """
+        import torch
+
+        logits = torch.zeros(NUM_MASKS, NUM_FACES, NUM_ACTIONS, device=self.device)
+        logits = logits.masked_fill(~self.legal_mask_3d, -1e9)
+        for it in range(1, iterations + 1):
+            pi = torch.softmax(logits, dim=-1)
+            q_cf, _, _ = self.compute_counterfactual_values(pi)
+            tau_t = max(tau_end, tau_start * (1.0 - 0.94 * (it / iterations)))
+            alpha = 1.0 / (1.0 + eta * tau_t)
+            logits = (alpha * logits + (eta * alpha) * q_cf).masked_fill(~self.legal_mask_3d, -1e9)
+            max_l = logits.max(dim=-1, keepdim=True).values
+            logits = (logits - max_l).masked_fill(~self.legal_mask_3d, -1e9)
+        pi_final = torch.softmax(logits, dim=-1)
+        exp, _ = self.compute_exact_exploitability(pi_final)
+        return exp

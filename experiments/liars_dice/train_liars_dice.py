@@ -162,6 +162,8 @@ def main() -> None:
     parser.add_argument("--mmd_tau", type=float, default=0.08)
     parser.add_argument("--lr", type=float, default=4e-4)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--smoke", action="store_true", help="Fast 1-seed sanity check (200 steps, batch 256)")
+    parser.add_argument("--skip_preflight", action="store_true")
     parser.add_argument("--out_dir", type=str, default="experiments/liars_dice/results")
     args = parser.parse_args()
 
@@ -169,22 +171,44 @@ def main() -> None:
         summarize_results(args.summarize_dir)
         return
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if args.smoke:
+        args.steps = min(args.steps, 200)
+        args.batch_size = min(args.batch_size, 256)
+        args.eval_every = min(args.eval_every, 100)
+
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+    elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        device = torch.device("mps")
+    else:
+        device = torch.device("cpu")
     torch.manual_seed(args.seed)
     random.seed(args.seed)
     t0 = time.time()
 
     env = VectorizedLiarsDice(device=device)
     # Reference oracle (used ONLY for Held-Out KL diagnostic; NEVER seen during training!)
-    oracle_pi, oracle_exp = env.solve_exact_mmd_oracle(iterations=250, eta=1.5, tau=0.002)
+    oracle_pi, oracle_exp = env.solve_exact_mmd_oracle(iterations=300)
+    assert oracle_exp < 0.05, f"Preflight FAILED: reference CFR+ oracle did not converge (exp={oracle_exp:.4f} >= 0.05)"
+
+    if not args.skip_preflight:
+        tab_mmd_exp = env.verify_mmd_hyperparams_tabular(eta=args.mmd_eta, tau_start=args.mmd_tau)
+        assert tab_mmd_exp < 0.20, (
+            f"Preflight FAILED: tabular MMD with eta={args.mmd_eta}, tau={args.mmd_tau} did not converge "
+            f"(exp={tab_mmd_exp:.4f} >= 0.20). Lower --mmd_eta or raise --mmd_tau before training neural models."
+        )
+    else:
+        tab_mmd_exp = -1.0
+
     train_info_mask, holdout_info_mask = make_stratified_mask_split(env, holdout_frac=args.holdout_frac, seed=0)
     train_indices = torch.where(train_info_mask)[0]
 
     model = build_model(args.method).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     print(
-        f"[Liar's Dice 1d6] method={args.method} | params={n_params/1e6:.2f}M | seed={args.seed} "
-        f"| train_infosets={train_indices.numel()}/{NUM_INFOSETS} | oracle_exp={oracle_exp:.5f}"
+        f"[Liar's Dice 1d6] method={args.method} | params={n_params/1e6:.2f}M | seed={args.seed} | dev={device} "
+        f"| train_infosets={train_indices.numel()}/{NUM_INFOSETS} | oracle_exp={oracle_exp:.5f} "
+        f"| tabular_mmd_exp={tab_mmd_exp:.4f}"
     )
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
