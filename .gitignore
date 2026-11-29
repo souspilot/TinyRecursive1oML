@@ -17,3 +17,5 @@
 *.blg
 *.out
 results_hpc/*
+kill_tests/assets/
+kill_tests/results/
