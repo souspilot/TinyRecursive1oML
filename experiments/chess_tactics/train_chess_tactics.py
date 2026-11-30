@@ -218,11 +218,11 @@ class LoopedChessTransformer(nn.Module):
                 z = z.detach()
             else:
                 z = self._step(z, e_x, ply_idx=t - 1)
-                if return_aux:
-                    if self.use_pv_aux and t <= 8:
-                        aux_outputs.append((t - 1, self.ply_head(z)))
-                    elif (not self.use_pv_aux) and t == mid_step:
-                        aux_outputs.append((0, self.head(z)))
+            if return_aux and (not torch.is_grad_enabled() or t > no_grad_steps):
+                if self.use_pv_aux and t <= 8:
+                    aux_outputs.append((t - 1, self.ply_head(z)))
+                elif (not self.use_pv_aux) and t == mid_step:
+                    aux_outputs.append((0, self.head(z)))
 
         return self.head(z), aux_outputs
 
