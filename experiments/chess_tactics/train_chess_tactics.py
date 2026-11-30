@@ -106,7 +106,12 @@ class SpatialMoveHead(nn.Module):
 
 
 class UnloopedChessTransformer(nn.Module):
-    """Faithful 12-layer unlooped Chess Transformer (~25M params, Ruoss et al. style)."""
+    """
+    Faithful 12-layer unlooped Chess Transformer (~21.4M params, Ruoss et al. style).
+    When `use_pv_aux=True` (`unlooped_12l_pv`), adds auxiliary spatial PV heads predicting
+    `m_1..m_5` from layers 4, 6, 8, 10, 12 so it receives the exact same Stockfish PV supervision
+    signal as `looped_4l_ply`.
+    """
 
     def __init__(
         self,
@@ -116,12 +121,18 @@ class UnloopedChessTransformer(nn.Module):
         n_heads: int = 8,
         mlp_hidden: int = 1024,
         n_layers: int = 12,
+        use_pv_aux: bool = False,
     ) -> None:
         super().__init__()
+        self.use_pv_aux = use_pv_aux
         self.emb = nn.Embedding(vocab_size, d_model)
         self.pos = nn.Parameter(torch.randn(1, seq_len, d_model) * 0.02)
         self.blocks = nn.ModuleList([TransformerBlock(d_model, n_heads, mlp_hidden) for _ in range(n_layers)])
         self.head = SpatialMoveHead(d_model)
+        if use_pv_aux:
+            # Tap layers 4, 6, 8, 10, 12 (1-indexed) to predict PV plies 0, 1, 2, 3, 4
+            self.pv_tap_layers = {3: 0, 5: 1, 7: 2, 9: 3, 11: 4}
+            self.pv_heads = nn.ModuleList([SpatialMoveHead(d_model) for _ in range(5)])
 
     def forward(
         self,
@@ -131,19 +142,23 @@ class UnloopedChessTransformer(nn.Module):
         return_aux: bool = False,
     ) -> Tuple[torch.Tensor, List[Tuple[int, torch.Tensor]]]:
         h = self.emb(boards) + self.pos
-        for blk in self.blocks:
+        aux_outputs: List[Tuple[int, torch.Tensor]] = []
+        for idx, blk in enumerate(self.blocks):
             h = blk(h)
-        return self.head(h), []
+            if return_aux and self.use_pv_aux and idx in self.pv_tap_layers:
+                ply_col = self.pv_tap_layers[idx]
+                aux_outputs.append((ply_col, self.pv_heads[ply_col](h)))
+        return self.head(h), aux_outputs
 
 
 class LoopedChessTransformer(nn.Module):
     """
-    Faithful 4-layer Looped Chess Transformer (~8.8M params = ~3x fewer than `unlooped_12l`):
-      - `use_ply_turn=False` (`looped_4l_width`): standard faithful Looped Transformer with input
-        re-injection (`adapter([Z_t, E_x])`), outer RMSNorm, and deep supervision on root move `m_1`.
-      - `use_ply_turn=True`  (`looped_4l_ply`): adds a 2-state alternating `MAX / MIN` turn embedding
-        `turn_emb(t % 2)` and auxiliary PV ply head predicting `(m_1 [MAX], m_2 [MIN], m_3 [MAX], ...)`
-        at each gradient-tracked loop `t`!
+    Faithful 4-layer Looped Chess Transformer (~7.5M params = ~2.85x fewer than `unlooped_12l`):
+      Supports the full 2x2 ablation over `(use_ply_turn, use_pv_aux)`:
+        - `looped_4l_width`     : use_ply_turn=False, use_pv_aux=False
+        - `looped_4l_turn_only` : use_ply_turn=True,  use_pv_aux=False
+        - `looped_4l_pv_noturn` : use_ply_turn=False, use_pv_aux=True
+        - `looped_4l_ply`       : use_ply_turn=True,  use_pv_aux=True
     """
 
     def __init__(
@@ -155,17 +170,20 @@ class LoopedChessTransformer(nn.Module):
         mlp_hidden: int = 1024,
         core_layers: int = 4,
         use_ply_turn: bool = False,
+        use_pv_aux: Optional[bool] = None,
     ) -> None:
         super().__init__()
         self.d_model = d_model
         self.use_ply_turn = use_ply_turn
+        self.use_pv_aux = use_ply_turn if use_pv_aux is None else use_pv_aux
         self.emb = nn.Embedding(vocab_size, d_model)
         self.pos = nn.Parameter(torch.randn(1, seq_len, d_model) * 0.02)
         self.register_buffer("z0", torch.zeros(1, seq_len, d_model))
         self.adapter = nn.Linear(2 * d_model, d_model, bias=False)
-        if use_ply_turn:
+        if self.use_ply_turn:
             # 2-state turn latent: 0 = MAX (active solver), 1 = MIN (opponent refutation)
             self.turn_emb = nn.Embedding(2, d_model)
+        if self.use_pv_aux:
             self.ply_head = SpatialMoveHead(d_model)
         self.core = nn.ModuleList([TransformerBlock(d_model, n_heads, mlp_hidden) for _ in range(core_layers)])
         self.outer_norm = RMSNorm(d_model)
@@ -201,9 +219,9 @@ class LoopedChessTransformer(nn.Module):
             else:
                 z = self._step(z, e_x, ply_idx=t - 1)
                 if return_aux:
-                    if self.use_ply_turn and t <= 8:
+                    if self.use_pv_aux and t <= 8:
                         aux_outputs.append((t - 1, self.ply_head(z)))
-                    elif (not self.use_ply_turn) and t == mid_step:
+                    elif (not self.use_pv_aux) and t == mid_step:
                         aux_outputs.append((0, self.head(z)))
 
         return self.head(z), aux_outputs
@@ -211,14 +229,28 @@ class LoopedChessTransformer(nn.Module):
 
 def build_chess_model(arch: str, d_model: int = 384, n_heads: int = 8, mlp_hidden: int = 1024) -> nn.Module:
     if arch == "unlooped_12l":
-        return UnloopedChessTransformer(d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, n_layers=12)
+        return UnloopedChessTransformer(
+            d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, n_layers=12, use_pv_aux=False
+        )
+    if arch == "unlooped_12l_pv":
+        return UnloopedChessTransformer(
+            d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, n_layers=12, use_pv_aux=True
+        )
     if arch == "looped_4l_width":
         return LoopedChessTransformer(
-            d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, core_layers=4, use_ply_turn=False
+            d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, core_layers=4, use_ply_turn=False, use_pv_aux=False
+        )
+    if arch == "looped_4l_turn_only":
+        return LoopedChessTransformer(
+            d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, core_layers=4, use_ply_turn=True, use_pv_aux=False
+        )
+    if arch == "looped_4l_pv_noturn":
+        return LoopedChessTransformer(
+            d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, core_layers=4, use_ply_turn=False, use_pv_aux=True
         )
     if arch == "looped_4l_ply":
         return LoopedChessTransformer(
-            d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, core_layers=4, use_ply_turn=True
+            d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, core_layers=4, use_ply_turn=True, use_pv_aux=True
         )
     raise ValueError(f"Unknown arch: {arch}")
 
@@ -286,7 +318,14 @@ def summarize_chess_results(results_dir: str) -> None:
         f"{'OOD-Mate4':>11} {'OOD-Mate5+':>11} | {'Mate4@T3':>9} {'Mate4@T8':>9} {'Mate4@T16':>10}"
     )
     print("-" * 114)
-    for arch in ["unlooped_12l", "looped_4l_width", "looped_4l_ply"]:
+    for arch in [
+        "unlooped_12l",
+        "unlooped_12l_pv",
+        "looped_4l_width",
+        "looped_4l_turn_only",
+        "looped_4l_pv_noturn",
+        "looped_4l_ply",
+    ]:
         runs = by_arch.get(arch, [])
         if not runs:
             continue
@@ -320,7 +359,14 @@ def main() -> None:
         "--arch",
         type=str,
         default="looped_4l_width",
-        choices=["unlooped_12l", "looped_4l_width", "looped_4l_ply"],
+        choices=[
+            "unlooped_12l",
+            "unlooped_12l_pv",
+            "looped_4l_width",
+            "looped_4l_turn_only",
+            "looped_4l_pv_noturn",
+            "looped_4l_ply",
+        ],
     )
     parser.add_argument("--summarize_dir", type=str, default=None)
     parser.add_argument("--data_dir", type=str, default="experiments/chess_tactics/data")
@@ -385,7 +431,8 @@ def main() -> None:
         args.arch, d_model=args.d_model, n_heads=args.n_heads, mlp_hidden=args.mlp_hidden
     ).to(device)
     n_params = sum(p.numel() for p in raw_model.parameters())
-    is_looped = args.arch != "unlooped_12l"
+    is_looped = args.arch.startswith("looped_")
+    use_aux_in_train = is_looped or (args.arch == "unlooped_12l_pv")
 
     if rank == 0:
         print(
@@ -434,7 +481,7 @@ def main() -> None:
 
         optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-            root_logits, aux_list = model(xb, loops=train_loops, grad_loops=4, return_aux=is_looped)
+            root_logits, aux_list = model(xb, loops=train_loops, grad_loops=4, return_aux=use_aux_in_train)
             loss = F.cross_entropy(root_logits.float(), y_root)
             if aux_list:
                 aux_terms: List[torch.Tensor] = []
