@@ -161,7 +161,7 @@ class LoopedChessTransformer(nn.Module):
         self.use_ply_turn = use_ply_turn
         self.emb = nn.Embedding(vocab_size, d_model)
         self.pos = nn.Parameter(torch.randn(1, seq_len, d_model) * 0.02)
-        self.z0 = nn.Parameter(torch.zeros(1, seq_len, d_model))
+        self.register_buffer("z0", torch.zeros(1, seq_len, d_model))
         self.adapter = nn.Linear(2 * d_model, d_model, bias=False)
         if use_ply_turn:
             # 2-state turn latent: 0 = MAX (active solver), 1 = MIN (opponent refutation)
@@ -394,7 +394,9 @@ def main() -> None:
             flush=True,
         )
 
-    model: nn.Module = DDP(raw_model, device_ids=[device.index]) if world_size > 1 else raw_model
+    model: nn.Module = (
+        DDP(raw_model, device_ids=[device.index], find_unused_parameters=is_looped) if world_size > 1 else raw_model
+    )
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.05)
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
     use_amp = device.type == "cuda"
