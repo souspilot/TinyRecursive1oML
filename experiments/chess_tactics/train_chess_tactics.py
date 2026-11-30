@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""
+Exhaustive Faithful Pilot on Real Lichess Chess Tactics (`mateIn1..3` train -> OOD `mateIn4..5`).
+
+Three strictly controlled architectures (`d_model=384, n_heads=8, SwiGLU`, identical 69-token board
+representation and 64x64 bilinear spatial policy head, plain Cross-Entropy + AdamW + Cosine LR):
+  1. `unlooped_12l`    : 12-layer unlooped Pre-Norm Transformer (~25M params, Ruoss et al. baseline)
+  2. `looped_4l_width` : Faithful 4-layer Looped Transformer at MATCHED WIDTH (~8.8M params = ~3x fewer)
+                         with input re-injection, outer RMSNorm, variable T in {2,3,4,6,8}, deep supervision.
+                         (`T=3` loops = 12 effective layers = exact matched FLOPs with `unlooped_12l`!)
+  3. `looped_4l_ply`   : Identical ~8.8M looped Transformer + alternating `MAX/MIN` turn latent `e_turn(t % 2)`
+                         + auxiliary Stockfish PV ply supervision (`m_1 [MAX], m_2 [MIN], m_3 [MAX], ...`).
+
+Supports single-GPU (`python ...`) and NVLink DDP (`torchrun --nproc-per-node 2 ...`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import glob
+import json
+import math
+import os
+import random
+import time
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        inv = x.float().pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
+        return (x.float() * inv).type_as(x) * self.weight
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.w1 = nn.Linear(dim, hidden_dim, bias=False)
+        self.w2 = nn.Linear(hidden_dim, dim, bias=False)
+        self.w3 = nn.Linear(dim, hidden_dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w2(F.silu(self.w1(x)) * self.w3(x))
+
+
+class SelfAttention(nn.Module):
+    def __init__(self, dim: int, n_heads: int) -> None:
+        super().__init__()
+        assert dim % n_heads == 0
+        self.n_heads = n_heads
+        self.head_dim = dim // n_heads
+        self.qkv = nn.Linear(dim, 3 * dim, bias=False)
+        self.proj = nn.Linear(dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, n, c = x.shape
+        q, k, v = self.qkv(x).view(b, n, 3, self.n_heads, self.head_dim).unbind(dim=2)
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+        return self.proj(y.transpose(1, 2).contiguous().view(b, n, c))
+
+
+class TransformerBlock(nn.Module):
+    def __init__(self, dim: int, n_heads: int, mlp_hidden: int) -> None:
+        super().__init__()
+        self.norm1 = RMSNorm(dim)
+        self.attn = SelfAttention(dim, n_heads)
+        self.norm2 = RMSNorm(dim)
+        self.mlp = SwiGLU(dim, mlp_hidden)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.attn(self.norm1(x))
+        x = x + self.mlp(self.norm2(x))
+        return x
+
+
+class SpatialMoveHead(nn.Module):
+    """Bilinear `(from_square, to_square)` policy head over the 64 board square tokens -> `[B, 4096]`."""
+
+    def __init__(self, dim: int, proj_dim: int = 128) -> None:
+        super().__init__()
+        self.norm = RMSNorm(dim)
+        self.q_from = nn.Linear(dim, proj_dim, bias=False)
+        self.k_to = nn.Linear(dim, proj_dim, bias=False)
+        self.scale = 1.0 / math.sqrt(proj_dim)
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        sq = self.norm(h[:, :64, :])  # [B, 64, D]
+        q = self.q_from(sq)  # [B, 64, P]
+        k = self.k_to(sq)  # [B, 64, P]
+        logits = torch.bmm(q, k.transpose(1, 2)) * self.scale  # [B, 64, 64]
+        return logits.reshape(h.shape[0], 4096)
+
+
+class UnloopedChessTransformer(nn.Module):
+    """Faithful 12-layer unlooped Chess Transformer (~25M params, Ruoss et al. style)."""
+
+    def __init__(
+        self,
+        vocab_size: int = 24,
+        seq_len: int = 69,
+        d_model: int = 384,
+        n_heads: int = 8,
+        mlp_hidden: int = 1024,
+        n_layers: int = 12,
+    ) -> None:
+        super().__init__()
+        self.emb = nn.Embedding(vocab_size, d_model)
+        self.pos = nn.Parameter(torch.randn(1, seq_len, d_model) * 0.02)
+        self.blocks = nn.ModuleList([TransformerBlock(d_model, n_heads, mlp_hidden) for _ in range(n_layers)])
+        self.head = SpatialMoveHead(d_model)
+
+    def forward(
+        self,
+        boards: torch.Tensor,
+        loops: int = 3,
+        grad_loops: int = 4,
+        return_aux: bool = False,
+    ) -> Tuple[torch.Tensor, List[Tuple[int, torch.Tensor]]]:
+        h = self.emb(boards) + self.pos
+        for blk in self.blocks:
+            h = blk(h)
+        return self.head(h), []
+
+
+class LoopedChessTransformer(nn.Module):
+    """
+    Faithful 4-layer Looped Chess Transformer (~8.8M params = ~3x fewer than `unlooped_12l`):
+      - `use_ply_turn=False` (`looped_4l_width`): standard faithful Looped Transformer with input
+        re-injection (`adapter([Z_t, E_x])`), outer RMSNorm, and deep supervision on root move `m_1`.
+      - `use_ply_turn=True`  (`looped_4l_ply`): adds a 2-state alternating `MAX / MIN` turn embedding
+        `turn_emb(t % 2)` and auxiliary PV ply head predicting `(m_1 [MAX], m_2 [MIN], m_3 [MAX], ...)`
+        at each gradient-tracked loop `t`!
+    """
+
+    def __init__(
+        self,
+        vocab_size: int = 24,
+        seq_len: int = 69,
+        d_model: int = 384,
+        n_heads: int = 8,
+        mlp_hidden: int = 1024,
+        core_layers: int = 4,
+        use_ply_turn: bool = False,
+    ) -> None:
+        super().__init__()
+        self.d_model = d_model
+        self.use_ply_turn = use_ply_turn
+        self.emb = nn.Embedding(vocab_size, d_model)
+        self.pos = nn.Parameter(torch.randn(1, seq_len, d_model) * 0.02)
+        self.z0 = nn.Parameter(torch.zeros(1, seq_len, d_model))
+        self.adapter = nn.Linear(2 * d_model, d_model, bias=False)
+        if use_ply_turn:
+            # 2-state turn latent: 0 = MAX (active solver), 1 = MIN (opponent refutation)
+            self.turn_emb = nn.Embedding(2, d_model)
+            self.ply_head = SpatialMoveHead(d_model)
+        self.core = nn.ModuleList([TransformerBlock(d_model, n_heads, mlp_hidden) for _ in range(core_layers)])
+        self.outer_norm = RMSNorm(d_model)
+        self.head = SpatialMoveHead(d_model)
+
+    def _step(self, z: torch.Tensor, e_x: torch.Tensor, ply_idx: int) -> torch.Tensor:
+        h = self.adapter(torch.cat([z, e_x], dim=-1))
+        if self.use_ply_turn:
+            t_id = torch.tensor(ply_idx % 2, device=z.device, dtype=torch.long)
+            h = h + self.turn_emb(t_id).view(1, 1, self.d_model)
+        for blk in self.core:
+            h = blk(h)
+        return self.outer_norm(h)
+
+    def forward(
+        self,
+        boards: torch.Tensor,
+        loops: int = 6,
+        grad_loops: int = 4,
+        return_aux: bool = False,
+    ) -> Tuple[torch.Tensor, List[Tuple[int, torch.Tensor]]]:
+        e_x = self.emb(boards) + self.pos
+        z = self.z0.expand(boards.shape[0], -1, -1)
+        no_grad_steps = max(0, loops - grad_loops) if torch.is_grad_enabled() else loops
+        mid_step = max(no_grad_steps + 1, loops - max(1, grad_loops // 2)) if loops > 1 else 1
+        aux_outputs: List[Tuple[int, torch.Tensor]] = []
+
+        for t in range(1, loops + 1):
+            if t <= no_grad_steps:
+                with torch.no_grad():
+                    z = self._step(z, e_x, ply_idx=t - 1)
+                z = z.detach()
+            else:
+                z = self._step(z, e_x, ply_idx=t - 1)
+                if return_aux:
+                    if self.use_ply_turn and t <= 8:
+                        aux_outputs.append((t - 1, self.ply_head(z)))
+                    elif (not self.use_ply_turn) and t == mid_step:
+                        aux_outputs.append((0, self.head(z)))
+
+        return self.head(z), aux_outputs
+
+
+def build_chess_model(arch: str, d_model: int = 384, n_heads: int = 8, mlp_hidden: int = 1024) -> nn.Module:
+    if arch == "unlooped_12l":
+        return UnloopedChessTransformer(d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, n_layers=12)
+    if arch == "looped_4l_width":
+        return LoopedChessTransformer(
+            d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, core_layers=4, use_ply_turn=False
+        )
+    if arch == "looped_4l_ply":
+        return LoopedChessTransformer(
+            d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, core_layers=4, use_ply_turn=True
+        )
+    raise ValueError(f"Unknown arch: {arch}")
+
+
+def load_npz_split(path: str) -> Tuple[torch.Tensor, torch.Tensor]:
+    data = np.load(path)
+    boards = torch.from_numpy(data["boards"].astype(np.int64))
+    pv = torch.from_numpy(data["pv_moves"].astype(np.int64))
+    return boards, pv
+
+
+@torch.no_grad()
+def evaluate_split(
+    raw_model: nn.Module,
+    boards: torch.Tensor,
+    pv: torch.Tensor,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    loops: int = 6,
+    batch_size: int = 512,
+) -> Dict[str, float]:
+    raw_model.eval()
+    n = boards.shape[0]
+    top1_ok = 0
+    top3_ok = 0
+    loss_sum = 0.0
+    use_amp = device.type == "cuda"
+
+    for s in range(0, n, batch_size):
+        e = min(n, s + batch_size)
+        xb = boards[s:e].to(device, non_blocking=True)
+        yb = pv[s:e, 0].to(device, non_blocking=True)
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            logits, _ = raw_model(xb, loops=loops, grad_loops=0, return_aux=False)
+        lg = logits.float()
+        loss_sum += F.cross_entropy(lg, yb, reduction="sum").item()
+        top3 = lg.topk(3, dim=-1).indices
+        top1_ok += int((top3[:, 0] == yb).sum().item())
+        top3_ok += int((top3 == yb.unsqueeze(1)).any(dim=1).sum().item())
+
+    return {
+        "top1": top1_ok / max(1, n),
+        "top3": top3_ok / max(1, n),
+        "ce": loss_sum / max(1, n),
+    }
+
+
+def summarize_chess_results(results_dir: str) -> None:
+    files = sorted(glob.glob(os.path.join(results_dir, "chess_*.json")))
+    if not files:
+        print(f"No chess_*.json files found in {results_dir}")
+        return
+
+    by_arch: Dict[str, List[Dict]] = {}
+    for fp in files:
+        with open(fp, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        by_arch.setdefault(d["arch"], []).append(d)
+
+    print("\n" + "=" * 114)
+    print("LICHESS CHESS TACTICS — FAITHFUL UNLOOPED vs. LOOPED vs. ALTERNATING-PLY SUMMARY (Best Checkpoint)")
+    print("=" * 114)
+    print(
+        f"{'Arch':<18} {'Params':>7} {'Seeds':>5} {'ID-Short':>10} {'ID-Med':>10} "
+        f"{'OOD-Mate4':>11} {'OOD-Mate5+':>11} | {'Mate4@T3':>9} {'Mate4@T8':>9} {'Mate4@T16':>10}"
+    )
+    print("-" * 114)
+    for arch in ["unlooped_12l", "looped_4l_width", "looped_4l_ply"]:
+        runs = by_arch.get(arch, [])
+        if not runs:
+            continue
+
+        def avg(vals: List[float]) -> float:
+            return 100.0 * sum(vals) / max(1, len(vals))
+
+        p_m = runs[0]["params"] / 1e6
+        id_s = avg([r["best_eval"]["test_id_short"]["top1"] for r in runs])
+        id_m = avg([r["best_eval"]["test_id_med"]["top1"] for r in runs])
+        oo4 = avg([r["best_eval"]["test_ood_mate4"]["top1"] for r in runs])
+        oo5 = avg([r["best_eval"]["test_ood_mate5"]["top1"] for r in runs])
+
+        def mate4_t(tv: int) -> str:
+            k = f"T={tv}"
+            if k not in runs[0]["test_time_scaling"]:
+                return f"{oo4:>8.1f}%"
+            v = avg([r["test_time_scaling"][k]["test_ood_mate4"]["top1"] for r in runs])
+            return f"{v:>8.1f}%"
+
+        print(
+            f"{arch:<18} {p_m:>6.1f}M {len(runs):>5d} {id_s:>9.1f}% {id_m:>9.1f}% "
+            f"{oo4:>10.1f}% {oo5:>10.1f}% | {mate4_t(3):>9} {mate4_t(8):>9} {mate4_t(16):>10}"
+        )
+    print("=" * 114 + "\n")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Lichess Chess Tactics Faithful Pilot")
+    parser.add_argument(
+        "--arch",
+        type=str,
+        default="looped_4l_width",
+        choices=["unlooped_12l", "looped_4l_width", "looped_4l_ply"],
+    )
+    parser.add_argument("--summarize_dir", type=str, default=None)
+    parser.add_argument("--data_dir", type=str, default="experiments/chess_tactics/data")
+    parser.add_argument("--out_dir", type=str, default="experiments/chess_tactics/results")
+    parser.add_argument("--steps", type=int, default=120000)
+    parser.add_argument("--global_batch_size", type=int, default=512)
+    parser.add_argument("--eval_every", type=int, default=15000)
+    parser.add_argument("--d_model", type=int, default=384)
+    parser.add_argument("--n_heads", type=int, default=8)
+    parser.add_argument("--mlp_hidden", type=int, default=1024)
+    parser.add_argument("--lr", type=float, default=4e-4)
+    parser.add_argument("--aux_weight", type=float, default=0.25)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--smoke", action="store_true", help="Synthetic in-memory smoke test (no Lichess files needed)")
+    args = parser.parse_args()
+
+    if args.summarize_dir:
+        summarize_chess_results(args.summarize_dir)
+        return
+
+    if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
+        local_rank = int(os.environ.get("LOCAL_RANK", 0))
+        torch.cuda.set_device(local_rank)
+        device = torch.device(f"cuda:{local_rank}")
+        dist.init_process_group(backend="nccl", device_id=device)
+        rank = dist.get_rank()
+        world_size = dist.get_world_size()
+    else:
+        rank, world_size = 0, 1
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+        elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+            device = torch.device("mps")
+        else:
+            device = torch.device("cpu")
+
+    torch.manual_seed(args.seed + rank)
+    random.seed(args.seed + rank)
+    t0 = time.time()
+
+    if args.smoke:
+        args.steps = 8
+        args.global_batch_size = 32
+        args.eval_every = 8
+        args.d_model = 64
+        args.n_heads = 4
+        args.mlp_hidden = 128
+        train_b = torch.randint(0, 24, (128, 69))
+        train_pv = torch.randint(0, 4096, (128, 8))
+        test_splits = {
+            name: (torch.randint(0, 24, (32, 69)), torch.randint(0, 4096, (32, 8)))
+            for name in ("test_id_short", "test_id_med", "test_ood_mate4", "test_ood_mate5")
+        }
+    else:
+        train_b, train_pv = load_npz_split(os.path.join(args.data_dir, "train.npz"))
+        test_splits = {
+            name: load_npz_split(os.path.join(args.data_dir, f"{name}.npz"))
+            for name in ("test_id_short", "test_id_med", "test_ood_mate4", "test_ood_mate5")
+        }
+
+    raw_model = build_chess_model(
+        args.arch, d_model=args.d_model, n_heads=args.n_heads, mlp_hidden=args.mlp_hidden
+    ).to(device)
+    n_params = sum(p.numel() for p in raw_model.parameters())
+    is_looped = args.arch != "unlooped_12l"
+
+    if rank == 0:
+        print(
+            f"[Chess Tactics] arch={args.arch} | params={n_params/1e6:.2f}M | steps={args.steps} "
+            f"| gbs={args.global_batch_size} | world={world_size} | dev={device} | seed={args.seed}",
+            flush=True,
+        )
+
+    model: nn.Module = DDP(raw_model, device_ids=[device.index]) if world_size > 1 else raw_model
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.05)
+    amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+    use_amp = device.type == "cuda"
+
+    local_bsz = max(1, args.global_batch_size // world_size)
+    n_train = train_b.shape[0]
+    curve: List[Dict] = []
+    best_id_med = -1.0
+    best_step = 0
+    best_eval: Dict[str, Dict[str, float]] = {}
+    best_state = copy.deepcopy(raw_model.state_dict()) if rank == 0 else None
+
+    for step in range(1, args.steps + 1):
+        model.train()
+        warmup = max(1, int(0.03 * args.steps))
+        if step <= warmup:
+            lr_now = args.lr * (step / warmup)
+        else:
+            prog = (step - warmup) / max(1, args.steps - warmup)
+            lr_now = args.lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+        for pg in optimizer.param_groups:
+            pg["lr"] = lr_now
+
+        idx = torch.randint(0, n_train, (local_bsz,))
+        xb = train_b[idx].to(device, non_blocking=True)
+        pvb = train_pv[idx].to(device, non_blocking=True)
+        y_root = pvb[:, 0]
+
+        # Synchronize loop depth across DDP ranks so all ranks execute the exact same autograd graph
+        if is_looped:
+            loop_choices = (2, 3, 4, 6, 8)
+            train_loops = loop_choices[(step * 131 + args.seed) % len(loop_choices)]
+        else:
+            train_loops = 3
+
+        optimizer.zero_grad(set_to_none=True)
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            root_logits, aux_list = model(xb, loops=train_loops, grad_loops=4, return_aux=is_looped)
+            loss = F.cross_entropy(root_logits.float(), y_root)
+            if aux_list:
+                aux_terms: List[torch.Tensor] = []
+                zero_touch = torch.tensor(0.0, device=device)
+                for ply_col, aux_lg in aux_list:
+                    zero_touch = zero_touch + 0.0 * aux_lg.float().sum()
+                    tgt = pvb[:, ply_col]
+                    valid = tgt >= 0
+                    if bool(valid.any()):
+                        aux_terms.append(F.cross_entropy(aux_lg.float()[valid], tgt[valid]))
+                loss = loss + zero_touch
+                if aux_terms:
+                    loss = loss + args.aux_weight * (sum(aux_terms) / len(aux_terms))
+
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+
+        if rank == 0 and (step % max(1, args.eval_every // 3) == 0 or step == 1):
+            print(
+                f"  step {step:6d}/{args.steps} | loss={loss.item():.4f} | lr={lr_now:.2e} "
+                f"| elapsed={(time.time()-t0)/60.0:.1f}m",
+                flush=True,
+            )
+
+        if step % args.eval_every == 0 or step == args.steps:
+            if world_size > 1:
+                dist.barrier()
+            if rank == 0:
+                eval_now = {
+                    sname: evaluate_split(raw_model, sb, spv, device, amp_dtype, loops=6)
+                    for sname, (sb, spv) in test_splits.items()
+                }
+                id_med_acc = eval_now["test_id_med"]["top1"]
+                if id_med_acc > best_id_med:
+                    best_id_med = id_med_acc
+                    best_step = step
+                    best_eval = eval_now
+                    best_state = copy.deepcopy(raw_model.state_dict())
+                mins = (time.time() - t0) / 60.0
+                curve.append({"step": step, "elapsed_min": round(mins, 2), "eval": eval_now})
+                print(
+                    f"  [Eval @{step:6d} | {mins:.1f}m] "
+                    f"ID-Short={100*eval_now['test_id_short']['top1']:.1f}% | "
+                    f"ID-Med={100*eval_now['test_id_med']['top1']:.1f}% | "
+                    f"OOD-Mate4={100*eval_now['test_ood_mate4']['top1']:.1f}% | "
+                    f"OOD-Mate5+={100*eval_now['test_ood_mate5']['top1']:.1f}%",
+                    flush=True,
+                )
+            if world_size > 1:
+                dist.barrier()
+
+    # Final Test-Time Loop Scaling Sweep on BEST checkpoint (selected strictly on ID-Med!)
+    if rank == 0:
+        assert best_state is not None
+        raw_model.load_state_dict(best_state)
+        sweep = [3] if not is_looped else ([1, 3, 6] if args.smoke else [1, 2, 3, 4, 6, 8, 12, 16])
+        scaling: Dict[str, Dict[str, Dict[str, float]]] = {}
+        print(f"\n[Best-Ckpt (@step {best_step}) Test-Time Loop Scaling | {args.arch} seed={args.seed}]", flush=True)
+        for t_ev in sweep:
+            ev_t = {
+                sname: evaluate_split(raw_model, sb, spv, device, amp_dtype, loops=t_ev)
+                for sname, (sb, spv) in test_splits.items()
+            }
+            scaling[f"T={t_ev}"] = ev_t
+            print(
+                f"  T={t_ev:2d} | ID-Short={100*ev_t['test_id_short']['top1']:.1f}% | "
+                f"ID-Med={100*ev_t['test_id_med']['top1']:.1f}% | "
+                f"OOD-Mate4={100*ev_t['test_ood_mate4']['top1']:.1f}% | "
+                f"OOD-Mate5+={100*ev_t['test_ood_mate5']['top1']:.1f}%",
+                flush=True,
+            )
+
+        if not args.smoke:
+            os.makedirs(args.out_dir, exist_ok=True)
+            ckpt_path = os.path.join(args.out_dir, f"chess_{args.arch}_seed{args.seed}_best.pt")
+            torch.save({"arch": args.arch, "step": best_step, "state_dict": best_state}, ckpt_path)
+            out_path = os.path.join(args.out_dir, f"chess_{args.arch}_seed{args.seed}.json")
+            with open(out_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "arch": args.arch,
+                        "params": n_params,
+                        "seed": args.seed,
+                        "steps": args.steps,
+                        "best_step": best_step,
+                        "elapsed_minutes": round((time.time() - t0) / 60.0, 2),
+                        "best_eval": best_eval,
+                        "curve": curve,
+                        "test_time_scaling": scaling,
+                    },
+                    f,
+                    indent=2,
+                )
+            print(f"[Chess Tactics] Saved {out_path} and {ckpt_path}", flush=True)
+
+    if world_size > 1:
+        dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

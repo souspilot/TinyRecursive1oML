@@ -21,3 +21,5 @@ kill_tests/assets/
 kill_tests/results/
 experiments/liars_dice/results/
 experiments/liars_dice/pilot_results/
+experiments/chess_tactics/data/
+experiments/chess_tactics/results/
