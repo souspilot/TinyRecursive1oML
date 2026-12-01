@@ -122,16 +122,25 @@ class UnloopedChessTransformer(nn.Module):
         mlp_hidden: int = 1024,
         n_layers: int = 12,
         use_pv_aux: bool = False,
+        pv_tap_mode: str = "progressive",
     ) -> None:
         super().__init__()
         self.use_pv_aux = use_pv_aux
+        self.pv_tap_mode = pv_tap_mode
         self.emb = nn.Embedding(vocab_size, d_model)
         self.pos = nn.Parameter(torch.randn(1, seq_len, d_model) * 0.02)
         self.blocks = nn.ModuleList([TransformerBlock(d_model, n_heads, mlp_hidden) for _ in range(n_layers)])
         self.head = SpatialMoveHead(d_model)
         if use_pv_aux:
-            # Tap layers 4, 6, 8, 10, 12 (1-indexed) to predict PV plies 0, 1, 2, 3, 4
-            self.pv_tap_layers = {3: 0, 5: 1, 7: 2, 9: 3, 11: 4}
+            if pv_tap_mode == "final":
+                # All 5 PV heads read out from the final layer (no early-layer bottleneck!)
+                self.pv_tap_layers = {}
+            elif n_layers == 20:
+                # Tap layers 4, 8, 12, 16, 20 (1-indexed) -> exact 4 layers per ply matching looped_4l!
+                self.pv_tap_layers = {3: 0, 7: 1, 11: 2, 15: 3, 19: 4}
+            else:
+                # Tap layers 4, 6, 8, 10, 12 (1-indexed) to predict PV plies 0, 1, 2, 3, 4
+                self.pv_tap_layers = {3: 0, 5: 1, 7: 2, 9: 3, 11: 4}
             self.pv_heads = nn.ModuleList([SpatialMoveHead(d_model) for _ in range(5)])
 
     def forward(
@@ -147,6 +156,9 @@ class UnloopedChessTransformer(nn.Module):
             h = blk(h)
             if return_aux and self.use_pv_aux and idx in self.pv_tap_layers:
                 ply_col = self.pv_tap_layers[idx]
+                aux_outputs.append((ply_col, self.pv_heads[ply_col](h)))
+        if return_aux and self.use_pv_aux and self.pv_tap_mode == "final":
+            for ply_col in range(5):
                 aux_outputs.append((ply_col, self.pv_heads[ply_col](h)))
         return self.head(h), aux_outputs
 
@@ -234,7 +246,15 @@ def build_chess_model(arch: str, d_model: int = 384, n_heads: int = 8, mlp_hidde
         )
     if arch == "unlooped_12l_pv":
         return UnloopedChessTransformer(
-            d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, n_layers=12, use_pv_aux=True
+            d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, n_layers=12, use_pv_aux=True, pv_tap_mode="progressive"
+        )
+    if arch == "unlooped_12l_pv_final":
+        return UnloopedChessTransformer(
+            d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, n_layers=12, use_pv_aux=True, pv_tap_mode="final"
+        )
+    if arch == "unlooped_20l_pv":
+        return UnloopedChessTransformer(
+            d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, n_layers=20, use_pv_aux=True, pv_tap_mode="progressive"
         )
     if arch == "looped_4l_width":
         return LoopedChessTransformer(
@@ -314,13 +334,15 @@ def summarize_chess_results(results_dir: str) -> None:
     print("LICHESS CHESS TACTICS — FAITHFUL UNLOOPED vs. LOOPED vs. ALTERNATING-PLY SUMMARY (Best Checkpoint)")
     print("=" * 114)
     print(
-        f"{'Arch':<18} {'Params':>7} {'Seeds':>5} {'ID-Short':>10} {'ID-Med':>10} "
+        f"{'Arch':<22} {'Params':>7} {'Seeds':>5} {'ID-Short':>10} {'ID-Med':>10} "
         f"{'OOD-Mate4':>11} {'OOD-Mate5+':>11} | {'Mate4@T3':>9} {'Mate4@T8':>9} {'Mate4@T16':>10}"
     )
-    print("-" * 114)
+    print("-" * 118)
     for arch in [
         "unlooped_12l",
         "unlooped_12l_pv",
+        "unlooped_12l_pv_final",
+        "unlooped_20l_pv",
         "looped_4l_width",
         "looped_4l_turn_only",
         "looped_4l_pv_noturn",
@@ -347,10 +369,10 @@ def summarize_chess_results(results_dir: str) -> None:
             return f"{v:>8.1f}%"
 
         print(
-            f"{arch:<18} {p_m:>6.1f}M {len(runs):>5d} {id_s:>9.1f}% {id_m:>9.1f}% "
+            f"{arch:<22} {p_m:>6.1f}M {len(runs):>5d} {id_s:>9.1f}% {id_m:>9.1f}% "
             f"{oo4:>10.1f}% {oo5:>10.1f}% | {mate4_t(3):>9} {mate4_t(8):>9} {mate4_t(16):>10}"
         )
-    print("=" * 114 + "\n")
+    print("=" * 118 + "\n")
 
 
 def main() -> None:
@@ -362,6 +384,8 @@ def main() -> None:
         choices=[
             "unlooped_12l",
             "unlooped_12l_pv",
+            "unlooped_12l_pv_final",
+            "unlooped_20l_pv",
             "looped_4l_width",
             "looped_4l_turn_only",
             "looped_4l_pv_noturn",
