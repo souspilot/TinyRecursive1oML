@@ -456,7 +456,7 @@ def main() -> None:
     ).to(device)
     n_params = sum(p.numel() for p in raw_model.parameters())
     is_looped = args.arch.startswith("looped_")
-    use_aux_in_train = is_looped or (args.arch == "unlooped_12l_pv")
+    use_aux_in_train = is_looped or bool(getattr(raw_model, "use_pv_aux", False))
 
     if rank == 0:
         print(
