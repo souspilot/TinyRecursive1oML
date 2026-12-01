@@ -117,6 +117,16 @@ def collect_latent_states(
                     z = model._step(z, e_x, ply_idx=t - 1)
                     seq_states.append(z[:, :64, :].float().cpu())
                 chunks.append(torch.stack(seq_states, dim=1))  # [B, T, 64, D]
+            elif arch.startswith("ebr_"):
+                from train_chess_tactics import _ebr_sphere
+                e_x = model.emb(xb) + model.pos
+                gen = torch.Generator(device=e_x.device).manual_seed(0)
+                z = _ebr_sphere(torch.randn(e_x.shape, device=e_x.device, dtype=e_x.dtype, generator=gen))
+                seq_states = []
+                for t in range(1, max_loops + 1):
+                    z = model._step(z, e_x, graded=False)
+                    seq_states.append(z[:, :64, :].float().cpu())
+                chunks.append(torch.stack(seq_states, dim=1))  # [B, T, 64, D]
             else:
                 h = model.emb(xb) + model.pos
                 tap_set = {3, 5, 7, 9, 11}
@@ -400,22 +410,23 @@ def main() -> None:
         states = collect_latent_states(model, arch, boards_np, device, amp_dtype, max_loops=8)
         rec: Dict = {"arch": arch, "d_model": d_model}
 
-        if arch.startswith("looped_"):
+        if arch.startswith(("looped_", "ebr_")):
             turn_res, w_dir, delta_wb, turn_probe = run_turn_clock_probe(states, n_train=n_train, device=device)
             rec["turn_clock_probe"] = turn_res
             t_str = "  ".join(f"{k}:{100*v['acc']:.1f}%({v['mean_logit']:+.1f})" for k, v in turn_res.items())
             print(f"  [1. Turn Clock Probe (t=6..8 ZERO-SHOT)] {t_str}")
 
-            steer_res = run_causal_turn_steering(
-                model, boards_np[n_train:], w_dir, delta_wb, turn_probe, device, amp_dtype, n_eval=min(500, n - n_train)
-            )
-            rec["causal_turn_steering"] = steer_res
-            for sname, svals in steer_res.items():
-                s_str = "  ".join(
-                    f"{k}:W={v['W%']}%/B={v['B%']}%(clk1W={v['clk1_W%']}%,clk2W={v['clk2_W%']}%)"
-                    for k, v in svals.items()
+            if arch.startswith("looped_"):
+                steer_res = run_causal_turn_steering(
+                    model, boards_np[n_train:], w_dir, delta_wb, turn_probe, device, amp_dtype, n_eval=min(500, n - n_train)
                 )
-                print(f"  [2. Pre-Step Steering: {sname}] {s_str}")
+                rec["causal_turn_steering"] = steer_res
+                for sname, svals in steer_res.items():
+                    s_str = "  ".join(
+                        f"{k}:W={v['W%']}%/B={v['B%']}%(clk1W={v['clk1_W%']}%,clk2W={v['clk2_W%']}%)"
+                        for k, v in svals.items()
+                    )
+                    print(f"  [2. Pre-Step Steering: {sname}] {s_str}")
 
         board_res = run_future_board_probe(states, future_boards, valid_ply, n_train=n_train, device=device)
         rec["future_board_probe"] = board_res

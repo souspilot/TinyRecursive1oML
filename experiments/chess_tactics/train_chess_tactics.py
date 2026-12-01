@@ -57,11 +57,13 @@ class SwiGLU(nn.Module):
 
 
 class SelfAttention(nn.Module):
-    def __init__(self, dim: int, n_heads: int) -> None:
+    def __init__(self, dim: int, n_heads: int, use_math_attn: bool = False) -> None:
         super().__init__()
         assert dim % n_heads == 0
         self.n_heads = n_heads
         self.head_dim = dim // n_heads
+        self.use_math_attn = use_math_attn
+        self.scale = 1.0 / math.sqrt(self.head_dim)
         self.qkv = nn.Linear(dim, 3 * dim, bias=False)
         self.proj = nn.Linear(dim, dim, bias=False)
 
@@ -69,15 +71,20 @@ class SelfAttention(nn.Module):
         b, n, c = x.shape
         q, k, v = self.qkv(x).view(b, n, 3, self.n_heads, self.head_dim).unbind(dim=2)
         q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+        if self.use_math_attn:
+            attn = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+            attn = F.softmax(attn.float(), dim=-1).to(q.dtype)
+            y = torch.matmul(attn, v)
+        else:
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=False)
         return self.proj(y.transpose(1, 2).contiguous().view(b, n, c))
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, dim: int, n_heads: int, mlp_hidden: int) -> None:
+    def __init__(self, dim: int, n_heads: int, mlp_hidden: int, use_math_attn: bool = False) -> None:
         super().__init__()
         self.norm1 = RMSNorm(dim)
-        self.attn = SelfAttention(dim, n_heads)
+        self.attn = SelfAttention(dim, n_heads, use_math_attn=use_math_attn)
         self.norm2 = RMSNorm(dim)
         self.mlp = SwiGLU(dim, mlp_hidden)
 
@@ -239,6 +246,110 @@ class LoopedChessTransformer(nn.Module):
         return self.head(z), aux_outputs
 
 
+def _ebr_rms_norm(z: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
+    inv = z.float().square().mean(dim=-1, keepdim=True).add(eps).rsqrt()
+    return (z.float() * inv).to(z.dtype)
+
+
+def _ebr_sphere(z: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
+    rms = z.float().square().mean(dim=(1, 2), keepdim=True).sqrt().clamp_min(eps)
+    return (z.float() / rms).to(z.dtype)
+
+
+class EBRChessTransformer(nn.Module):
+    """
+    Faithful Energy-Based Reasoner (`wwillchen/ebr`, arXiv:2611.08977) on Lichess Chess Tactics:
+      - Scalar energy `E(z, x) = sum_cells PerCellEnergyHead(Transformer_4L(z + e_x))`
+      - Conservative descent microstep: `z <- sphere(rms_norm(z) + noise - alpha * dE/dz)`
+      - Uses explicit math attention so second-order `autograd.grad(..., create_graph=True)` works in bf16.
+      - Supports both `ebr_4l_root` (`use_pv_aux=False`) and `ebr_4l_pv` (`use_pv_aux=True`)!
+    """
+
+    def __init__(
+        self,
+        vocab_size: int = 24,
+        seq_len: int = 69,
+        d_model: int = 384,
+        n_heads: int = 8,
+        mlp_hidden: int = 1024,
+        core_layers: int = 4,
+        use_pv_aux: bool = False,
+        noise_scale: float = 0.05,
+        init_step_size: float = 50.0,
+    ) -> None:
+        super().__init__()
+        self.d_model = d_model
+        self.seq_len = seq_len
+        self.use_pv_aux = use_pv_aux
+        self.noise_scale = noise_scale
+        self.emb = nn.Embedding(vocab_size, d_model)
+        self.pos = nn.Parameter(torch.randn(1, seq_len, d_model) * 0.02)
+        self.core = nn.ModuleList(
+            [TransformerBlock(d_model, n_heads, mlp_hidden, use_math_attn=True) for _ in range(core_layers)]
+        )
+        # Exact PerCellEnergyHead from wwillchen/ebr/models/energy.py
+        self.energy_hidden = nn.Linear(d_model, d_model, bias=True)
+        self.energy_output = nn.Linear(d_model, 1, bias=False)
+        # Learnable positive descent step size alpha (initialized to match EBR gradient scale)
+        self.log_step_size = nn.Parameter(torch.tensor(math.log(init_step_size), dtype=torch.float32))
+        self.head = SpatialMoveHead(d_model)
+        if self.use_pv_aux:
+            self.ply_head = SpatialMoveHead(d_model)
+
+    def _energy(self, z: torch.Tensor, e_x: torch.Tensor) -> torch.Tensor:
+        h = z + e_x
+        for blk in self.core:
+            h = blk(h)
+        e_cell = self.energy_output(F.silu(self.energy_hidden(h)))
+        return e_cell.float().squeeze(-1).sum(dim=1)  # [B]
+
+    def _step(self, z: torch.Tensor, e_x: torch.Tensor, graded: bool) -> torch.Tensor:
+        with torch.enable_grad():
+            v = _ebr_rms_norm(z)
+            if self.training and self.noise_scale > 0.0:
+                v = v + torch.randn_like(v) * self.noise_scale
+            if not v.requires_grad:
+                v = v.detach().requires_grad_(True)
+            energy = self._energy(v, e_x)
+            grad = torch.autograd.grad(energy.sum(), v, create_graph=graded)[0]
+            alpha = self.log_step_size.exp().clamp(0.1, 2000.0).to(v.dtype)
+            if self.training:
+                # EBR step-size jitter U[0.85, 1.15] per row
+                jitter = torch.empty((z.shape[0], 1, 1), device=z.device, dtype=v.dtype).uniform_(0.85, 1.15)
+                alpha = alpha * jitter
+            z_next = _ebr_sphere(v - alpha * grad)
+        return z_next if graded else z_next.detach()
+
+    def forward(
+        self,
+        boards: torch.Tensor,
+        loops: int = 6,
+        grad_loops: int = 4,
+        return_aux: bool = False,
+    ) -> Tuple[torch.Tensor, List[Tuple[int, torch.Tensor]]]:
+        e_x = self.emb(boards) + self.pos
+        if self.training:
+            z = _ebr_sphere(torch.randn_like(e_x))
+        else:
+            gen = torch.Generator(device=e_x.device).manual_seed(0)
+            z = _ebr_sphere(torch.randn(e_x.shape, device=e_x.device, dtype=e_x.dtype, generator=gen))
+
+        no_grad_steps = max(0, loops - grad_loops) if torch.is_grad_enabled() else loops
+        mid_step = max(no_grad_steps + 1, loops - max(1, grad_loops // 2)) if loops > 1 else 1
+        aux_outputs: List[Tuple[int, torch.Tensor]] = []
+
+        for t in range(1, loops + 1):
+            graded = self.training and torch.is_grad_enabled() and (t > no_grad_steps)
+            z = self._step(z, e_x, graded=graded)
+            if return_aux and (not torch.is_grad_enabled() or t > no_grad_steps):
+                if self.use_pv_aux and t <= 8:
+                    aux_outputs.append((t - 1, self.ply_head(z)))
+                elif (not self.use_pv_aux) and t == mid_step:
+                    aux_outputs.append((0, self.head(z)))
+
+        return self.head(z), aux_outputs
+
+
 def build_chess_model(arch: str, d_model: int = 384, n_heads: int = 8, mlp_hidden: int = 1024) -> nn.Module:
     if arch == "unlooped_12l":
         return UnloopedChessTransformer(
@@ -271,6 +382,14 @@ def build_chess_model(arch: str, d_model: int = 384, n_heads: int = 8, mlp_hidde
     if arch == "looped_4l_ply":
         return LoopedChessTransformer(
             d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, core_layers=4, use_ply_turn=True, use_pv_aux=True
+        )
+    if arch == "ebr_4l_root":
+        return EBRChessTransformer(
+            d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, core_layers=4, use_pv_aux=False
+        )
+    if arch == "ebr_4l_pv":
+        return EBRChessTransformer(
+            d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, core_layers=4, use_pv_aux=True
         )
     raise ValueError(f"Unknown arch: {arch}")
 
@@ -343,6 +462,8 @@ def summarize_chess_results(results_dir: str) -> None:
         "unlooped_12l_pv",
         "unlooped_12l_pv_final",
         "unlooped_20l_pv",
+        "ebr_4l_root",
+        "ebr_4l_pv",
         "looped_4l_width",
         "looped_4l_turn_only",
         "looped_4l_pv_noturn",
@@ -386,6 +507,8 @@ def main() -> None:
             "unlooped_12l_pv",
             "unlooped_12l_pv_final",
             "unlooped_20l_pv",
+            "ebr_4l_root",
+            "ebr_4l_pv",
             "looped_4l_width",
             "looped_4l_turn_only",
             "looped_4l_pv_noturn",
@@ -455,7 +578,7 @@ def main() -> None:
         args.arch, d_model=args.d_model, n_heads=args.n_heads, mlp_hidden=args.mlp_hidden
     ).to(device)
     n_params = sum(p.numel() for p in raw_model.parameters())
-    is_looped = args.arch.startswith("looped_")
+    is_looped = args.arch.startswith(("looped_", "ebr_"))
     use_aux_in_train = is_looped or bool(getattr(raw_model, "use_pv_aux", False))
 
     if rank == 0:
