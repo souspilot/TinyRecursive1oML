@@ -133,7 +133,7 @@ def run_turn_clock_probe(
     states: torch.Tensor,  # [N, 8, 64, D]
     n_train: int,
     device: torch.device,
-) -> Tuple[Dict[str, Dict[str, float]], torch.Tensor, torch.Tensor]:
+) -> Tuple[Dict[str, Dict[str, float]], torch.Tensor, torch.Tensor, nn.Linear]:
     """
     Fit linear classifier on pooled `h_t = states[:, t, :, :].mean(dim=1)` over `t = 0..4` (plies 1..5)
     to predict `y = t % 2` (`0` = White/MAX, `1` = Black/MIN). Evaluate on held-out puzzles across `t = 1..8`.
@@ -143,7 +143,7 @@ def run_turn_clock_probe(
     x_tr = h[:n_train, :5, :].reshape(-1, d).to(device)
     y_tr = torch.arange(5, device=device).remainder(2).repeat(n_train).float()
 
-    # Exact closed-form ridge logistic/linear probe (fast & deterministic, 100 steps L-BFGS / Adam)
+    # Exact closed-form ridge logistic/linear probe (fast & deterministic, 250 steps AdamW)
     probe = nn.Linear(d, 1).to(device)
     opt = torch.optim.AdamW(probe.parameters(), lr=1e-2, weight_decay=1e-2)
     for _ in range(250):
@@ -166,7 +166,7 @@ def run_turn_clock_probe(
         mu_white = h[:n_train, [0, 2, 4], :].mean(dim=(0, 1)).to(device)
         mu_black = h[:n_train, [1, 3], :].mean(dim=(0, 1)).to(device)
         w_dir = probe.weight.squeeze(0).detach()
-    return res, w_dir, (mu_white - mu_black)
+    return res, w_dir, (mu_white - mu_black), probe
 
 
 @torch.no_grad()
@@ -175,24 +175,31 @@ def run_causal_turn_steering(
     boards_np: np.ndarray,
     w_dir: torch.Tensor,
     delta_wb: torch.Tensor,
+    turn_probe: nn.Linear,
     device: torch.device,
     amp_dtype: torch.dtype,
     n_eval: int = 500,
 ) -> Dict[str, Dict[str, float]]:
     """
-    Causal intervention on `looped_4l_pv_noturn`:
-      - At `t = 2` (normally predicting Black's reply), add `+alpha * proj_vec` along the 1D turn
-        direction `u = w / ||w||` (toward White) and measure fraction of `ply_head` predictions whose
-        `from_square` holds a WHITE piece vs BLACK piece!
-      - At `t = 1` (normally predicting White's move), shift in the opposite direction (`Black`).
+    PRE-`_step` Causal Intervention on `looped_4l_pv_noturn` (testing whether `f_theta` itself reads
+    the latent turn state to decide which color moves next AND whether the oscillator phase-resets!):
+      - Intervene on `z_1` (White state, whose normal next step `z_2 = _step(z_1)` plays BLACK):
+        add `-alpha * vec` (pushing `z_1` toward Black) so `f_theta` thinks Black just moved and
+        therefore generates a WHITE move at `z_2`, and then oscillates back to BLACK at `z_3`!
+      - Intervene on `z_2` (Black state, whose normal next step `z_3 = _step(z_2)` plays WHITE):
+        add `+alpha * vec` (pushing `z_2` toward White) so `f_theta` generates a BLACK move at `z_3`,
+        and oscillates back to WHITE at `z_4`!
+    Tests BOTH the 1D probe direction `u = w / ||w||` AND the full mean-difference `delta_wb`.
     """
     if not hasattr(model, "ply_head"):
         return {}
     u = F.normalize(w_dir.float(), dim=0)  # [D]
-    # Align `u` so `+u` points toward WHITE (since target 0 = White had negative logit -> flip if needed)
+    # Align `u` so `+u` points toward WHITE (same orientation as `delta_wb = mu_white - mu_black`)
     if torch.dot(u, delta_wb.float()).item() < 0:
         u = -u
     proj_mag = torch.dot(delta_wb.float(), u).abs().item()
+    vec_1d = proj_mag * u  # 1D projection of White - Black
+    vec_full = delta_wb.float()  # Full D-dim White - Black mean difference
 
     n_act = min(n_eval, boards_np.shape[0])
     xb = torch.from_numpy(boards_np[:n_act].astype(np.int64)).to(device)
@@ -206,18 +213,33 @@ def run_causal_turn_steering(
         z2 = model._step(z1, e_x, ply_idx=1)
 
     out: Dict[str, Dict[str, float]] = {}
-    for label, z_base, sign_dir in [("steer_t2_Black_to_White", z2, +1.0), ("steer_t1_White_to_Black", z1, -1.0)]:
+    configs = [
+        ("pre_step_1D_z1_to_z2(B->W)", z1, -1.0, vec_1d, (0.0, 1.0, 2.0, 4.0, 8.0)),
+        ("pre_step_1D_z2_to_z3(W->B)", z2, +1.0, vec_1d, (0.0, 1.0, 2.0, 4.0, 8.0)),
+        ("pre_step_FULL_z1_to_z2(B->W)", z1, -1.0, vec_full, (0.0, 0.5, 1.0, 1.5)),
+        ("pre_step_FULL_z2_to_z3(W->B)", z2, +1.0, vec_full, (0.0, 0.5, 1.0, 1.5)),
+    ]
+    for label, z_base, sign_dir, vec, alphas in configs:
         row: Dict[str, float] = {}
-        for alpha in (0.0, 0.5, 1.0, 1.5, 2.5):
-            shift = (sign_dir * alpha * proj_mag * u).to(z_base.dtype).view(1, 1, -1)
-            z_mod = z_base + shift
-            lg = model.ply_head(z_mod).float()
+        for alpha in alphas:
+            shift = (sign_dir * alpha * vec).to(z_base.dtype).view(1, 1, -1)
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                z_next = model._step(z_base + shift, e_x, ply_idx=1)
+                z_next2 = model._step(z_next, e_x, ply_idx=2)
+                lg = model.ply_head(z_next).float()
             from_sq = (lg.argmax(dim=-1) // 64).cpu().numpy()
             picked_tok = b0[np.arange(n_act), from_sq]
             white_frac = float(((picked_tok >= 1) & (picked_tok <= 6)).mean())
             black_frac = float(((picked_tok >= 7) & (picked_tok <= 12)).mean())
-            row[f"a={alpha:.1f}_white%"] = round(100.0 * white_frac, 1)
-            row[f"a={alpha:.1f}_black%"] = round(100.0 * black_frac, 1)
+            # Also check turn-clock probe on `z_next` and `z_next2` (logit < 0 => White, > 0 => Black)
+            clk1_w = float((turn_probe(z_next[:, :64, :].float().mean(dim=1)).squeeze(-1) < 0).float().mean().item())
+            clk2_w = float((turn_probe(z_next2[:, :64, :].float().mean(dim=1)).squeeze(-1) < 0).float().mean().item())
+            row[f"a={alpha:g}"] = {
+                "W%": round(100.0 * white_frac, 1),
+                "B%": round(100.0 * black_frac, 1),
+                "clk1_W%": round(100.0 * clk1_w, 1),
+                "clk2_W%": round(100.0 * clk2_w, 1),
+            }
         out[label] = row
     return out
 
@@ -283,6 +305,59 @@ def run_future_board_probe(
     return res
 
 
+def run_per_ply_board_probe(
+    states: torch.Tensor,  # [N, T, 64, D]
+    future_boards: np.ndarray,  # [N, 8, 64]
+    valid_ply: np.ndarray,  # [N, 8]
+    n_train: int,
+    device: torch.device,
+) -> Dict[str, Dict[str, float]]:
+    """
+    Fair control for `unlooped_12l_pv` vs `looped_4l_pv_noturn`:
+    Fits a SEPARATE linear probe `R^D -> 13` for each ply `t = 1..5` individually so untied layers
+    are not handicapped by basis drift across depth. Comparing Shared vs Per-Ply quantifies both:
+      (a) raw future-board decodability at each ply, and
+      (b) coordinate-basis alignment across plies (Shared ≈ Per-Ply iff basis is shared!).
+    """
+    _, t_avail, _, d = states.shape
+    t_max = min(5, t_avail)
+    fb_t = torch.from_numpy(future_boards.astype(np.int64))
+    vp_t = torch.from_numpy(valid_ply)
+
+    res: Dict[str, Dict[str, float]] = {}
+    bsz = 16384
+    for t in range(1, t_max + 1):
+        tr_mask = vp_t[:n_train, t]
+        ev_mask = vp_t[n_train:, t]
+        if not bool(tr_mask.any()) or not bool(ev_mask.any()):
+            continue
+        x_tr = states[:n_train, t - 1][tr_mask].reshape(-1, d)
+        y_tr = fb_t[:n_train, t][tr_mask].reshape(-1)
+
+        probe = nn.Linear(d, 13).to(device)
+        opt = torch.optim.AdamW(probe.parameters(), lr=1e-2, weight_decay=1e-3)
+        n_sq = x_tr.shape[0]
+        for _ in range(15):
+            perm = torch.randperm(n_sq)
+            for s in range(0, n_sq, bsz):
+                idx = perm[s : s + bsz]
+                opt.zero_grad()
+                loss = F.cross_entropy(probe(x_tr[idx].to(device)), y_tr[idx].to(device))
+                loss.backward()
+                opt.step()
+
+        with torch.no_grad():
+            z_ev = states[n_train:, t - 1][ev_mask].to(device)
+            y_ev = fb_t[n_train:, t][ev_mask].to(device)
+            b0_ev = fb_t[n_train:, 0][ev_mask].to(device)
+            pred = probe(z_ev).argmax(dim=-1)
+            all_acc = (pred == y_ev).float().mean().item()
+            changed = y_ev != b0_ev
+            chg_acc = (pred[changed] == y_ev[changed]).float().mean().item() if bool(changed.any()) else 0.0
+            res[f"t={t}"] = {"all_sq_acc": all_acc, "changed_sq_acc": chg_acc}
+    return res
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Mechanistic Probes for Looped Chess Transformers")
     parser.add_argument("--data_dir", type=str, default="experiments/chess_tactics/data")
@@ -326,22 +401,31 @@ def main() -> None:
         rec: Dict = {"arch": arch, "d_model": d_model}
 
         if arch.startswith("looped_"):
-            turn_res, w_dir, delta_wb = run_turn_clock_probe(states, n_train=n_train, device=device)
+            turn_res, w_dir, delta_wb, turn_probe = run_turn_clock_probe(states, n_train=n_train, device=device)
             rec["turn_clock_probe"] = turn_res
             t_str = "  ".join(f"{k}:{100*v['acc']:.1f}%({v['mean_logit']:+.1f})" for k, v in turn_res.items())
             print(f"  [1. Turn Clock Probe (t=6..8 ZERO-SHOT)] {t_str}")
 
             steer_res = run_causal_turn_steering(
-                model, boards_np[n_train:], w_dir, delta_wb, device, amp_dtype, n_eval=min(500, n - n_train)
+                model, boards_np[n_train:], w_dir, delta_wb, turn_probe, device, amp_dtype, n_eval=min(500, n - n_train)
             )
             rec["causal_turn_steering"] = steer_res
             for sname, svals in steer_res.items():
-                print(f"  [2. Causal Steering: {sname}] {svals}")
+                s_str = "  ".join(
+                    f"{k}:W={v['W%']}%/B={v['B%']}%(clk1W={v['clk1_W%']}%,clk2W={v['clk2_W%']}%)"
+                    for k, v in svals.items()
+                )
+                print(f"  [2. Pre-Step Steering: {sname}] {s_str}")
 
         board_res = run_future_board_probe(states, future_boards, valid_ply, n_train=n_train, device=device)
         rec["future_board_probe"] = board_res
         b_str = "  ".join(f"{k}:{100*v['changed_sq_acc']:.1f}%chg({100*v['all_sq_acc']:.1f}%all)" for k, v in board_res.items())
-        print(f"  [3. Future Board Probe (Changed-Sq Acc!)] {b_str}")
+        print(f"  [3a. Future Board Probe — SHARED (Changed-Sq!)]  {b_str}")
+
+        per_ply_res = run_per_ply_board_probe(states, future_boards, valid_ply, n_train=n_train, device=device)
+        rec["future_board_probe_per_ply"] = per_ply_res
+        p_str = "  ".join(f"{k}:{100*v['changed_sq_acc']:.1f}%chg({100*v['all_sq_acc']:.1f}%all)" for k, v in per_ply_res.items())
+        print(f"  [3b. Future Board Probe — PER-PLY (Control)]     {p_str}")
         results[tag_full] = rec
 
     os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
