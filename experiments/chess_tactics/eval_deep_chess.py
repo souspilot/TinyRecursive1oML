@@ -319,7 +319,7 @@ def main() -> None:
             )
 
         ply_probe = {}
-        if arch in ("unlooped_12l_pv", "unlooped_12l_pv_final", "unlooped_20l_pv", "ebr_4l_pv", "looped_4l_pv_noturn", "looped_4l_ply"):
+        if arch in ("unlooped_12l_pv", "unlooped_12l_pv_final", "unlooped_20l_pv", "unlooped_12l_cot_think", "ebr_4l_pv", "looped_4l_pv_noturn", "looped_4l_ply"):
             ply_probe["ood_mate4"] = probe_ply_head(
                 model, splits["test_ood_mate4"][0], splits["test_ood_mate4"][1], device, amp_dtype, max_puzzles=args.max_puzzles
             )

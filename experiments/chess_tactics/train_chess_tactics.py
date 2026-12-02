@@ -354,12 +354,14 @@ class EBRChessTransformer(nn.Module):
 
 class CoTChessTransformer(nn.Module):
     """
-    Explicit Autoregressive Token-CoT Baseline (`unlooped_12l_cot_think`, ~22.9M params):
-      - Prefix-LM 12-layer Transformer: bidirectional over 69 board tokens, causal over 6 CoT tokens
-        `[BOS, m_1, m_2, m_3, m_4, m_5]`.
-      - Training (teacher-forced): `BOS -> p1`, `m_1 -> p2`, ..., `m_4 -> p5`, and `m_5 -> p1_final`.
-      - Inference (true autoregressive greedy rollout): generates `m_1..m_5` one token at a time,
-        then outputs `p1_final` conditioned on its own 5-ply CoT rollout!
+    Fair, Zero-Shortcut Explicit Autoregressive Token-CoT Baseline (`unlooped_12l_cot_think`, ~21.5M params):
+      - Prefix-LM 12-layer Transformer: bidirectional over 69 board tokens, causal over PV move tokens
+        `[BOS, m_1, m_2, m_3, m_4]`.
+      - Uses the EXACT same `SpatialMoveHead` conditioned on `(h_board[:, :64] + h_cot_k)` (zero param bloat!).
+      - Training (teacher-forced, ZERO copy shortcut):
+          `BOS -> p1` (full root loss weight 1.0)
+          `m_1 -> p2`, `m_2 -> p3`, `m_3 -> p4`, `m_4 -> p5` (aux PV loss weight `aux_weight`)
+      - Inference (true autoregressive greedy rollout): generates `p1..p8` one token at a time!
     """
 
     def __init__(
@@ -375,18 +377,16 @@ class CoTChessTransformer(nn.Module):
         super().__init__()
         self.seq_len = seq_len
         self.cot_steps = cot_steps
+        self.max_eval_steps = 8
         self.use_pv_aux = True
         self.emb = nn.Embedding(vocab_size, d_model)
-        self.pos = nn.Parameter(torch.randn(1, seq_len + cot_steps + 1, d_model) * 0.02)
-        # Factorized move token embeddings (from_sq + to_sq) + special BOS / PAD embeddings
+        self.pos = nn.Parameter(torch.randn(1, seq_len + self.max_eval_steps, d_model) * 0.02)
         self.from_emb = nn.Embedding(64, d_model)
         self.to_emb = nn.Embedding(64, d_model)
         self.bos_emb = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
         self.pad_emb = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
         self.blocks = nn.ModuleList([TransformerBlock(d_model, n_heads, mlp_hidden) for _ in range(n_layers)])
-        self.final_norm = RMSNorm(d_model)
-        self.cot_head = nn.Linear(d_model, 4096, bias=False)
-        self.root_head = nn.Linear(d_model, 4096, bias=False)
+        self.head = SpatialMoveHead(d_model)
 
     def _embed_moves(self, moves: torch.Tensor) -> torch.Tensor:
         valid = moves >= 0
@@ -396,13 +396,10 @@ class CoTChessTransformer(nn.Module):
         return torch.where(valid.unsqueeze(-1), mv_e, pad)
 
     def _prefix_mask(self, total_len: int, device: torch.device) -> torch.Tensor:
-        # Bidirectional over [0..seq_len-1], causal over [seq_len..total_len-1]
         mask = torch.ones((total_len, total_len), dtype=torch.bool, device=device)
         cot_len = total_len - self.seq_len
         if cot_len > 0:
-            # Board tokens cannot attend to CoT tokens
             mask[: self.seq_len, self.seq_len :] = False
-            # CoT tokens attend causally to earlier CoT tokens (and fully to board tokens)
             causal = torch.tril(torch.ones((cot_len, cot_len), dtype=torch.bool, device=device))
             mask[self.seq_len :, self.seq_len :] = causal
         return mask
@@ -411,7 +408,11 @@ class CoTChessTransformer(nn.Module):
         mask = self._prefix_mask(h.shape[1], h.device)
         for blk in self.blocks:
             h = blk(h, attn_mask=mask)
-        return self.final_norm(h)
+        return h
+
+    def _move_logits(self, h_board_sq: torch.Tensor, h_cot_tok: torch.Tensor) -> torch.Tensor:
+        # Condition the 64 board square representations on the current CoT token state
+        return self.head(h_board_sq + h_cot_tok.unsqueeze(1))
 
     def forward(
         self,
@@ -426,33 +427,38 @@ class CoTChessTransformer(nn.Module):
         bos = self.bos_emb.expand(b, 1, -1)
 
         if self.training and pv_targets is not None:
-            # Teacher-forced 5-ply CoT rollout: [board(69), BOS, m1, m2, m3, m4, m5]
-            mv_e = self._embed_moves(pv_targets[:, : self.cot_steps])
-            x = torch.cat([board_e, bos, mv_e], dim=1) + self.pos[:, : self.seq_len + 1 + self.cot_steps, :]
+            # Teacher-forced [board(69), BOS, m1, m2, m3, m4]: BOS->p1 (root), m1..m4->p2..p5 (aux)
+            mv_e = self._embed_moves(pv_targets[:, : self.cot_steps - 1])
+            x = torch.cat([board_e, bos, mv_e], dim=1) + self.pos[:, : self.seq_len + self.cot_steps, :]
             h = self._run_blocks(x)
+            h_sq = h[:, :64, :]
+            root_logits = self._move_logits(h_sq, h[:, self.seq_len, :])
             aux_outputs: List[Tuple[int, torch.Tensor]] = []
             if return_aux:
-                for k in range(self.cot_steps):
-                    aux_outputs.append((k, self.cot_head(h[:, self.seq_len + k, :])))
-            root_logits = self.root_head(h[:, self.seq_len + self.cot_steps, :])
+                for k in range(1, self.cot_steps):
+                    aux_outputs.append((k, self._move_logits(h_sq, h[:, self.seq_len + k, :])))
             return root_logits, aux_outputs
 
-        # True autoregressive greedy rollout at inference time!
+        # Inference: fast single forward when only root move needed, or true autoregressive rollout if return_aux=True!
+        if not return_aux:
+            seq = torch.cat([board_e, bos], dim=1) + self.pos[:, : self.seq_len + 1, :]
+            h = self._run_blocks(seq)
+            return self._move_logits(h[:, :64, :], h[:, -1, :]), []
+
         cot_tokens: List[torch.Tensor] = [bos]
         aux_outputs = []
-        for k in range(self.cot_steps):
+        root_logits: Optional[torch.Tensor] = None
+        for k in range(self.max_eval_steps):
             seq = torch.cat([board_e] + cot_tokens, dim=1)
             seq = seq + self.pos[:, : seq.shape[1], :]
             h = self._run_blocks(seq)
-            lg_k = self.cot_head(h[:, -1, :])
-            if return_aux:
-                aux_outputs.append((k, lg_k))
+            lg_k = self._move_logits(h[:, :64, :], h[:, -1, :])
+            if k == 0:
+                root_logits = lg_k
+            aux_outputs.append((k, lg_k))
             pred_mv = lg_k.argmax(dim=-1)
             cot_tokens.append(self._embed_moves(pred_mv.unsqueeze(1)))
-        seq = torch.cat([board_e] + cot_tokens, dim=1)
-        seq = seq + self.pos[:, : seq.shape[1], :]
-        h = self._run_blocks(seq)
-        root_logits = self.root_head(h[:, -1, :])
+        assert root_logits is not None
         return root_logits, aux_outputs
 
 
