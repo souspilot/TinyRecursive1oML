@@ -67,16 +67,18 @@ class SelfAttention(nn.Module):
         self.qkv = nn.Linear(dim, 3 * dim, bias=False)
         self.proj = nn.Linear(dim, dim, bias=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, attn_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         b, n, c = x.shape
         q, k, v = self.qkv(x).view(b, n, 3, self.n_heads, self.head_dim).unbind(dim=2)
         q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
         if self.use_math_attn:
             attn = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+            if attn_mask is not None:
+                attn = attn.masked_fill(~attn_mask, float("-inf"))
             attn = F.softmax(attn.float(), dim=-1).to(q.dtype)
             y = torch.matmul(attn, v)
         else:
-            y = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
         return self.proj(y.transpose(1, 2).contiguous().view(b, n, c))
 
 
@@ -88,8 +90,8 @@ class TransformerBlock(nn.Module):
         self.norm2 = RMSNorm(dim)
         self.mlp = SwiGLU(dim, mlp_hidden)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x))
+    def forward(self, x: torch.Tensor, attn_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        x = x + self.attn(self.norm1(x), attn_mask=attn_mask)
         x = x + self.mlp(self.norm2(x))
         return x
 
@@ -350,6 +352,110 @@ class EBRChessTransformer(nn.Module):
         return self.head(z), aux_outputs
 
 
+class CoTChessTransformer(nn.Module):
+    """
+    Explicit Autoregressive Token-CoT Baseline (`unlooped_12l_cot_think`, ~22.9M params):
+      - Prefix-LM 12-layer Transformer: bidirectional over 69 board tokens, causal over 6 CoT tokens
+        `[BOS, m_1, m_2, m_3, m_4, m_5]`.
+      - Training (teacher-forced): `BOS -> p1`, `m_1 -> p2`, ..., `m_4 -> p5`, and `m_5 -> p1_final`.
+      - Inference (true autoregressive greedy rollout): generates `m_1..m_5` one token at a time,
+        then outputs `p1_final` conditioned on its own 5-ply CoT rollout!
+    """
+
+    def __init__(
+        self,
+        vocab_size: int = 24,
+        seq_len: int = 69,
+        d_model: int = 384,
+        n_heads: int = 8,
+        mlp_hidden: int = 1024,
+        n_layers: int = 12,
+        cot_steps: int = 5,
+    ) -> None:
+        super().__init__()
+        self.seq_len = seq_len
+        self.cot_steps = cot_steps
+        self.use_pv_aux = True
+        self.emb = nn.Embedding(vocab_size, d_model)
+        self.pos = nn.Parameter(torch.randn(1, seq_len + cot_steps + 1, d_model) * 0.02)
+        # Factorized move token embeddings (from_sq + to_sq) + special BOS / PAD embeddings
+        self.from_emb = nn.Embedding(64, d_model)
+        self.to_emb = nn.Embedding(64, d_model)
+        self.bos_emb = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
+        self.pad_emb = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
+        self.blocks = nn.ModuleList([TransformerBlock(d_model, n_heads, mlp_hidden) for _ in range(n_layers)])
+        self.final_norm = RMSNorm(d_model)
+        self.cot_head = nn.Linear(d_model, 4096, bias=False)
+        self.root_head = nn.Linear(d_model, 4096, bias=False)
+
+    def _embed_moves(self, moves: torch.Tensor) -> torch.Tensor:
+        valid = moves >= 0
+        safe = moves.clamp(min=0)
+        mv_e = self.from_emb(safe // 64) + self.to_emb(safe % 64)
+        pad = self.pad_emb.expand_as(mv_e)
+        return torch.where(valid.unsqueeze(-1), mv_e, pad)
+
+    def _prefix_mask(self, total_len: int, device: torch.device) -> torch.Tensor:
+        # Bidirectional over [0..seq_len-1], causal over [seq_len..total_len-1]
+        mask = torch.ones((total_len, total_len), dtype=torch.bool, device=device)
+        cot_len = total_len - self.seq_len
+        if cot_len > 0:
+            # Board tokens cannot attend to CoT tokens
+            mask[: self.seq_len, self.seq_len :] = False
+            # CoT tokens attend causally to earlier CoT tokens (and fully to board tokens)
+            causal = torch.tril(torch.ones((cot_len, cot_len), dtype=torch.bool, device=device))
+            mask[self.seq_len :, self.seq_len :] = causal
+        return mask
+
+    def _run_blocks(self, h: torch.Tensor) -> torch.Tensor:
+        mask = self._prefix_mask(h.shape[1], h.device)
+        for blk in self.blocks:
+            h = blk(h, attn_mask=mask)
+        return self.final_norm(h)
+
+    def forward(
+        self,
+        boards: torch.Tensor,
+        loops: int = 3,
+        grad_loops: int = 4,
+        return_aux: bool = False,
+        pv_targets: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, List[Tuple[int, torch.Tensor]]]:
+        b = boards.shape[0]
+        board_e = self.emb(boards)
+        bos = self.bos_emb.expand(b, 1, -1)
+
+        if self.training and pv_targets is not None:
+            # Teacher-forced 5-ply CoT rollout: [board(69), BOS, m1, m2, m3, m4, m5]
+            mv_e = self._embed_moves(pv_targets[:, : self.cot_steps])
+            x = torch.cat([board_e, bos, mv_e], dim=1) + self.pos[:, : self.seq_len + 1 + self.cot_steps, :]
+            h = self._run_blocks(x)
+            aux_outputs: List[Tuple[int, torch.Tensor]] = []
+            if return_aux:
+                for k in range(self.cot_steps):
+                    aux_outputs.append((k, self.cot_head(h[:, self.seq_len + k, :])))
+            root_logits = self.root_head(h[:, self.seq_len + self.cot_steps, :])
+            return root_logits, aux_outputs
+
+        # True autoregressive greedy rollout at inference time!
+        cot_tokens: List[torch.Tensor] = [bos]
+        aux_outputs = []
+        for k in range(self.cot_steps):
+            seq = torch.cat([board_e] + cot_tokens, dim=1)
+            seq = seq + self.pos[:, : seq.shape[1], :]
+            h = self._run_blocks(seq)
+            lg_k = self.cot_head(h[:, -1, :])
+            if return_aux:
+                aux_outputs.append((k, lg_k))
+            pred_mv = lg_k.argmax(dim=-1)
+            cot_tokens.append(self._embed_moves(pred_mv.unsqueeze(1)))
+        seq = torch.cat([board_e] + cot_tokens, dim=1)
+        seq = seq + self.pos[:, : seq.shape[1], :]
+        h = self._run_blocks(seq)
+        root_logits = self.root_head(h[:, -1, :])
+        return root_logits, aux_outputs
+
+
 def build_chess_model(arch: str, d_model: int = 384, n_heads: int = 8, mlp_hidden: int = 1024) -> nn.Module:
     if arch == "unlooped_12l":
         return UnloopedChessTransformer(
@@ -366,6 +472,10 @@ def build_chess_model(arch: str, d_model: int = 384, n_heads: int = 8, mlp_hidde
     if arch == "unlooped_20l_pv":
         return UnloopedChessTransformer(
             d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, n_layers=20, use_pv_aux=True, pv_tap_mode="progressive"
+        )
+    if arch == "unlooped_12l_cot_think":
+        return CoTChessTransformer(
+            d_model=d_model, n_heads=n_heads, mlp_hidden=mlp_hidden, n_layers=12, cot_steps=5
         )
     if arch == "looped_4l_width":
         return LoopedChessTransformer(
@@ -462,13 +572,31 @@ def summarize_chess_results(results_dir: str) -> None:
         "unlooped_12l_pv",
         "unlooped_12l_pv_final",
         "unlooped_20l_pv",
+        "unlooped_12l_cot_think",
         "ebr_4l_root",
         "ebr_4l_pv",
         "looped_4l_width",
         "looped_4l_turn_only",
         "looped_4l_pv_noturn",
         "looped_4l_ply",
-    ]:
+    ] + sorted(
+        k
+        for k in by_arch
+        if k
+        not in {
+            "unlooped_12l",
+            "unlooped_12l_pv",
+            "unlooped_12l_pv_final",
+            "unlooped_20l_pv",
+            "unlooped_12l_cot_think",
+            "ebr_4l_root",
+            "ebr_4l_pv",
+            "looped_4l_width",
+            "looped_4l_turn_only",
+            "looped_4l_pv_noturn",
+            "looped_4l_ply",
+        }
+    ):
         runs = by_arch.get(arch, [])
         if not runs:
             continue
@@ -507,6 +635,7 @@ def main() -> None:
             "unlooped_12l_pv",
             "unlooped_12l_pv_final",
             "unlooped_20l_pv",
+            "unlooped_12l_cot_think",
             "ebr_4l_root",
             "ebr_4l_pv",
             "looped_4l_width",
@@ -526,6 +655,9 @@ def main() -> None:
     parser.add_argument("--mlp_hidden", type=int, default=1024)
     parser.add_argument("--lr", type=float, default=4e-4)
     parser.add_argument("--aux_weight", type=float, default=0.25)
+    parser.add_argument("--grad_loops", type=int, default=4)
+    parser.add_argument("--max_train_plies", type=int, default=8, help="Filter train puzzles to <= K plies (e.g. 3 for mateIn1..2 only)")
+    parser.add_argument("--tag_suffix", type=str, default="", help="Optional suffix for saved files/summary (e.g. _g8 or _3ply)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--smoke", action="store_true", help="Synthetic in-memory smoke test (no Lichess files needed)")
     args = parser.parse_args()
@@ -569,6 +701,14 @@ def main() -> None:
         }
     else:
         train_b, train_pv = load_npz_split(os.path.join(args.data_dir, "train.npz"))
+        if args.max_train_plies < 8:
+            n_valid = (train_pv >= 0).sum(dim=1)
+            keep = n_valid <= args.max_train_plies
+            train_b = train_b[keep]
+            train_pv = train_pv[keep].clone()
+            train_pv[:, args.max_train_plies :] = -1
+            if rank == 0:
+                print(f"[Filter] max_train_plies={args.max_train_plies}: kept {train_b.shape[0]} train puzzles", flush=True)
         test_splits = {
             name: load_npz_split(os.path.join(args.data_dir, f"{name}.npz"))
             for name in ("test_id_short", "test_id_med", "test_ood_mate4", "test_ood_mate5")
@@ -628,7 +768,14 @@ def main() -> None:
 
         optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-            root_logits, aux_list = model(xb, loops=train_loops, grad_loops=4, return_aux=use_aux_in_train)
+            if args.arch == "unlooped_12l_cot_think":
+                root_logits, aux_list = model(
+                    xb, loops=train_loops, grad_loops=args.grad_loops, return_aux=use_aux_in_train, pv_targets=pvb
+                )
+            else:
+                root_logits, aux_list = model(
+                    xb, loops=train_loops, grad_loops=args.grad_loops, return_aux=use_aux_in_train
+                )
             loss = F.cross_entropy(root_logits.float(), y_root)
             if aux_list:
                 aux_terms: List[torch.Tensor] = []
@@ -704,13 +851,14 @@ def main() -> None:
 
         if not args.smoke:
             os.makedirs(args.out_dir, exist_ok=True)
-            ckpt_path = os.path.join(args.out_dir, f"chess_{args.arch}_seed{args.seed}_best.pt")
-            torch.save({"arch": args.arch, "step": best_step, "state_dict": best_state}, ckpt_path)
-            out_path = os.path.join(args.out_dir, f"chess_{args.arch}_seed{args.seed}.json")
+            arch_tag = f"{args.arch}{args.tag_suffix}"
+            ckpt_path = os.path.join(args.out_dir, f"chess_{arch_tag}_seed{args.seed}_best.pt")
+            torch.save({"arch": args.arch, "arch_tag": arch_tag, "step": best_step, "state_dict": best_state}, ckpt_path)
+            out_path = os.path.join(args.out_dir, f"chess_{arch_tag}_seed{args.seed}.json")
             with open(out_path, "w", encoding="utf-8") as f:
                 json.dump(
                     {
-                        "arch": args.arch,
+                        "arch": arch_tag,
                         "params": n_params,
                         "seed": args.seed,
                         "steps": args.steps,
