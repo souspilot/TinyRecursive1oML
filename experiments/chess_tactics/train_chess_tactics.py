@@ -663,6 +663,8 @@ def main() -> None:
     parser.add_argument("--aux_weight", type=float, default=0.25)
     parser.add_argument("--grad_loops", type=int, default=4)
     parser.add_argument("--max_train_plies", type=int, default=8, help="Filter train puzzles to <= K plies (e.g. 3 for mateIn1..2 only)")
+    parser.add_argument("--pv_keep_frac", type=float, default=1.0, help="Fraction of train puzzles keeping PV plies p2..p5 (e.g. 0.01, 0.05, 0.10)")
+    parser.add_argument("--train_npz", type=str, default=None, help="Optional custom train .npz (e.g. self-play pseudo-PV)")
     parser.add_argument("--tag_suffix", type=str, default="", help="Optional suffix for saved files/summary (e.g. _g8 or _3ply)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--smoke", action="store_true", help="Synthetic in-memory smoke test (no Lichess files needed)")
@@ -706,7 +708,8 @@ def main() -> None:
             for name in ("test_id_short", "test_id_med", "test_ood_mate4", "test_ood_mate5")
         }
     else:
-        train_b, train_pv = load_npz_split(os.path.join(args.data_dir, "train.npz"))
+        train_path = args.train_npz if args.train_npz else os.path.join(args.data_dir, "train.npz")
+        train_b, train_pv = load_npz_split(train_path)
         if args.max_train_plies < 8:
             n_valid = (train_pv >= 0).sum(dim=1)
             keep = n_valid <= args.max_train_plies
@@ -715,6 +718,17 @@ def main() -> None:
             train_pv[:, args.max_train_plies :] = -1
             if rank == 0:
                 print(f"[Filter] max_train_plies={args.max_train_plies}: kept {train_b.shape[0]} train puzzles", flush=True)
+        if args.pv_keep_frac < 1.0:
+            gen_pv = torch.Generator().manual_seed(args.seed + 999)
+            keep_pv = torch.rand(train_pv.shape[0], generator=gen_pv) < args.pv_keep_frac
+            train_pv = train_pv.clone()
+            train_pv[~keep_pv, 1:] = -1
+            if rank == 0:
+                print(
+                    f"[Sparse PV] pv_keep_frac={args.pv_keep_frac:.3f}: kept p2..p5 on "
+                    f"{int(keep_pv.sum().item())}/{train_pv.shape[0]} train puzzles (100% root p1 kept)",
+                    flush=True,
+                )
         test_splits = {
             name: load_npz_split(os.path.join(args.data_dir, f"{name}.npz"))
             for name in ("test_id_short", "test_id_med", "test_ood_mate4", "test_ood_mate5")
